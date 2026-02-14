@@ -17,21 +17,21 @@ pub struct GameLayout {
 /// Compute layout areas for the game screen.
 ///
 /// Layout (top to bottom):
-/// - Status bar (1 line)
-/// - Dealer area (7 lines: label + 5 card lines + value)
-/// - Player area (7 lines: label + 5 card lines + value)
+/// - Status bar (3 lines)
+/// - Dealer area (12 lines: label + 10 card pixel rows + padding)
+/// - Player area (12 lines: label + 10 card pixel rows + padding)
 /// - Controls area (3 lines)
 /// - Chips bar (1 line)
 pub fn compute_layout(area: Rect) -> GameLayout {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),  // status area
-            Constraint::Length(8),  // dealer area
-            Constraint::Length(8),  // player area
-            Constraint::Length(3),  // controls area
-            Constraint::Length(1),  // chips bar
-            Constraint::Min(0),    // remaining space (unused)
+            Constraint::Length(3),   // status area
+            Constraint::Length(12),  // dealer area
+            Constraint::Length(12),  // player area
+            Constraint::Length(3),   // controls area
+            Constraint::Length(1),   // chips bar
+            Constraint::Min(0),     // remaining space (unused)
         ])
         .split(area);
 

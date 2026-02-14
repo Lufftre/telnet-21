@@ -6,7 +6,8 @@ use ratatui::widgets::Widget;
 
 use crate::game::card::Card;
 use crate::game::hand::HandValue;
-use crate::tui::cards::render_hand_cards;
+use crate::tui::card_render::{draw_hand, hand_pixel_size};
+use crate::tui::framebuffer::PixelBuffer;
 
 /// A widget that displays a hand of cards with a label and value.
 pub struct HandWidget<'a> {
@@ -63,16 +64,26 @@ impl Widget for HandWidget<'_> {
         ]);
         buf.set_line(area.x, area.y, &label_line, area.width);
 
-        // Render card art
-        let card_lines = render_hand_cards(self.cards, &self.face_down_indices);
-        for (i, line) in card_lines.iter().enumerate() {
-            let y = area.y + 1 + i as u16;
-            if y >= area.y + area.height {
-                break;
-            }
-            let span = Span::styled(line.as_str(), Style::default().fg(Color::White));
-            buf.set_line(area.x + 1, y, &Line::from(span), area.width.saturating_sub(1));
+        // Render cards via pixel framebuffer
+        if self.cards.is_empty() {
+            return;
         }
+
+        let (pw, ph) = hand_pixel_size(self.cards.len());
+        if pw == 0 || ph == 0 {
+            return;
+        }
+
+        let mut pixel_buf = PixelBuffer::new(pw, ph);
+        draw_hand(&mut pixel_buf, self.cards, &self.face_down_indices);
+
+        let card_area = Rect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width.saturating_sub(1).min(pw as u16),
+            height: area.height.saturating_sub(1).min(ph.div_ceil(2) as u16),
+        };
+        pixel_buf.render_to_buffer(buf, card_area);
     }
 }
 
