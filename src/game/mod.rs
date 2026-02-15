@@ -15,6 +15,7 @@ pub use player::{HandState, PlayerState};
 pub use rules::{calculate_payout, is_valid_action};
 pub use state::{GamePhase, GameState, RoundResult};
 pub use table::{
-    is_valid_table_action, join_table, leave_table, process_table_action, SeatId, SeatState,
-    TableAction, TablePhase, TableState, MAX_SEATS,
+    begin_dealer_turn, complete_dealer_flip, complete_dealer_turn, dealer_draw_one,
+    is_valid_table_action, join_table, leave_table, process_table_action, resolve_round_mp,
+    HitAnim, HitTarget, SeatId, SeatState, TableAction, TablePhase, TableState, MAX_SEATS,
 };

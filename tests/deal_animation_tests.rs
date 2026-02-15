@@ -1,7 +1,8 @@
 use claude_crew::game::card::{Card, Deck, Rank, Suit};
 use claude_crew::game::hand::Hand;
 use claude_crew::game::table::{
-    complete_deal, join_table, process_table_action, TableAction, TablePhase, TableState,
+    complete_deal, complete_dealer_flip, dealer_draw_one, join_table, process_table_action,
+    resolve_round_mp, HitTarget, TableAction, TablePhase, TableState,
 };
 use rand::SeedableRng;
 
@@ -28,6 +29,8 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         deck: Deck::from_cards(cards),
         message: None,
         deal_started: None,
+        hit_anim: None,
+        flip_anim: None,
     }
 }
 
@@ -125,4 +128,90 @@ fn test_complete_deal_with_natural_goes_to_resolution() {
     // Player has blackjack, no actions needed → Resolution
     assert_eq!(table.phase, TablePhase::Resolution);
     assert!(table.deal_started.is_none());
+}
+
+#[test]
+fn test_hit_animation_lifecycle() {
+    // Player 5+6=11, hits 2 -> 13
+    let mut table = table_with_deck(&[
+        c(Rank::Five), c(Rank::King), c(Rank::Six), c(Rank::Eight),
+        c(Rank::Two),
+    ]);
+    let mut rng = test_rng();
+
+    join_table(&mut table, "Alice".into(), 1000).unwrap();
+    process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
+
+    assert!(!table.is_animating(), "no animation before hit");
+    assert!(table.hit_anim.is_none());
+
+    process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
+
+    assert!(table.is_animating(), "should be animating after hit");
+    let anim = table.hit_anim.as_ref().unwrap();
+    assert_eq!(anim.target, HitTarget::Player(0));
+    assert_eq!(anim.card_index, 2);
+}
+
+#[test]
+fn test_dealer_turn_step_by_step_integration() {
+    // Player K+9=19 stands. Dealer 7+6=13.
+    // Dealer draws from filler (Two's): 13+2=15, 15+2=17, stops.
+    let mut table = table_with_deck(&[
+        c(Rank::King), c(Rank::Seven),
+        c(Rank::Nine), c(Rank::Six),
+    ]);
+    let mut rng = test_rng();
+
+    join_table(&mut table, "Alice".into(), 1000).unwrap();
+    process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
+    process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+
+    // Auto-entered DealerTurn
+    assert_eq!(table.phase, TablePhase::DealerTurn);
+    assert!(table.flip_anim.is_some(), "flip anim should start");
+    assert!(table.is_animating());
+
+    // Complete flip
+    complete_dealer_flip(&mut table);
+    assert!(table.flip_anim.is_none());
+
+    // Dealer draws until standing
+    let mut draw_count = 0;
+    while dealer_draw_one(&mut table) {
+        assert!(table.hit_anim.is_some());
+        assert_eq!(table.hit_anim.as_ref().unwrap().target, HitTarget::Dealer);
+        table.hit_anim = None;
+        draw_count += 1;
+        assert!(draw_count <= 10, "safety: dealer should not draw forever");
+    }
+    assert!(draw_count > 0, "dealer at 13 should draw at least once");
+
+    // Resolve
+    resolve_round_mp(&mut table);
+    assert_eq!(table.phase, TablePhase::Resolution);
+}
+
+#[test]
+fn test_double_down_triggers_dealer_flip() {
+    // Single player: 5+6=11, doubles with King=21
+    // Dealer: 7+8=15
+    let mut table = table_with_deck(&[
+        c(Rank::Five), c(Rank::Seven),
+        c(Rank::Six),  c(Rank::Eight),
+        c(Rank::King),
+    ]);
+    let mut rng = test_rng();
+
+    join_table(&mut table, "Alice".into(), 1000).unwrap();
+    process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
+    process_table_action(&mut table, 0, TableAction::DoubleDown, &mut rng).unwrap();
+
+    // Single player doubled -> auto-advance -> begin_dealer_turn
+    assert_eq!(table.phase, TablePhase::DealerTurn);
+    assert!(table.hit_anim.is_none(), "begin_dealer_turn clears hit_anim");
+    assert!(table.flip_anim.is_some(), "begin_dealer_turn sets flip_anim");
 }

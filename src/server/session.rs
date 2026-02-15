@@ -104,7 +104,7 @@ impl Session {
         anim_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
-            let animating = self.table_handle.current_state().deal_started.is_some();
+            let animating = self.table_handle.current_state().is_animating();
 
             tokio::select! {
                 // Table state changed — re-render

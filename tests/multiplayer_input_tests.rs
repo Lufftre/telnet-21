@@ -1,7 +1,8 @@
 use claude_crew::game::card::{Card, Deck, Rank, Suit};
 use claude_crew::game::hand::Hand;
 use claude_crew::game::table::{
-    complete_deal, join_table, process_table_action, TableAction, TablePhase, TableState,
+    complete_deal, complete_dealer_turn, join_table, process_table_action, TableAction,
+    TablePhase, TableState,
 };
 use claude_crew::tui::input::{map_to_table_command, InputResult, KeyEvent};
 use rand::SeedableRng;
@@ -28,6 +29,8 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         deck: Deck::from_cards(cards),
         message: None,
         deal_started: None,
+        hit_anim: None,
+        flip_anim: None,
     }
 }
 
@@ -62,6 +65,7 @@ fn test_table_cmd_quit_always_works() {
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     complete_deal(&mut table);
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
     assert_eq!(
         map_to_table_command(&q, &table, 0, ""),
@@ -193,6 +197,7 @@ fn test_table_cmd_ready_during_resolution() {
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     complete_deal(&mut table);
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+    complete_dealer_turn(&mut table);
 
     assert_eq!(table.phase, TablePhase::Resolution);
 

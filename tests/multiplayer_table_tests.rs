@@ -2,8 +2,8 @@ use claude_crew::game::card::{Card, Deck, Rank, Suit};
 use claude_crew::game::hand::Hand;
 use claude_crew::game::state::RoundResult;
 use claude_crew::game::table::{
-    complete_deal, join_table, leave_table, process_table_action, TableAction, TablePhase,
-    TableState,
+    complete_deal, complete_dealer_turn, join_table, leave_table, process_table_action,
+    TableAction, TablePhase, TableState,
 };
 use rand::SeedableRng;
 
@@ -30,6 +30,8 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         deck: Deck::from_cards(cards),
         message: None,
         deal_started: None,
+        hit_anim: None,
+        flip_anim: None,
     }
 }
 
@@ -76,7 +78,9 @@ fn test_two_player_full_round() {
     ));
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
 
-    // Resolution
+    // Dealer turn → Resolution
+    assert_eq!(table.phase, TablePhase::DealerTurn);
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 
     let alice = table.seats[0].as_ref().unwrap();
@@ -142,7 +146,9 @@ fn test_three_player_turn_order() {
     ));
     process_table_action(&mut table, 2, TableAction::Stand, &mut rng).unwrap();
 
-    // After all stand → dealer plays → resolution
+    // After all stand → dealer turn → resolution
+    assert_eq!(table.phase, TablePhase::DealerTurn);
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 }
 
@@ -309,6 +315,7 @@ fn test_mixed_results_correct_payouts() {
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
     process_table_action(&mut table, 2, TableAction::Stand, &mut rng).unwrap();
 
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 
     let alice = table.seats[0].as_ref().unwrap();
@@ -367,6 +374,7 @@ fn test_multi_round_chip_tracking() {
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
 
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
     assert_eq!(table.seats[0].as_ref().unwrap().chips, 1100); // won
     assert_eq!(table.seats[1].as_ref().unwrap().chips, 900); // lost
@@ -385,6 +393,7 @@ fn test_multi_round_chip_tracking() {
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
 
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 
     // Dealer: 5+6+K=21, P0: K+8=18 → Lose, P1: K+7=17 → Lose
@@ -621,8 +630,9 @@ fn test_queued_player_joins_next_round() {
     let bob_seat = join_table(&mut table, "Bob".into(), 1000).unwrap();
     assert!(!table.seats[bob_seat].as_ref().unwrap().in_round);
 
-    // Alice stands → resolution
+    // Alice stands → dealer turn → resolution
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 
     // Alice readies (Bob is not in_round, so only Alice needs to ready)
@@ -800,6 +810,7 @@ fn test_five_players_full_round() {
         process_table_action(&mut table, i, TableAction::Stand, &mut rng).unwrap();
     }
 
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 
     // Verify all players have results
@@ -836,6 +847,7 @@ fn test_single_player_backwards_compat() {
     ));
 
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+    complete_dealer_turn(&mut table);
     assert_eq!(table.phase, TablePhase::Resolution);
 
     // K+9=19 vs K+8=18 → Win

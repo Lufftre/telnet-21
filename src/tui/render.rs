@@ -8,8 +8,10 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::game::hand::HandValue;
 use crate::game::state::{GamePhase, GameState};
-use crate::game::table::{SeatId, TablePhase, TableState};
-use crate::tui::card_render::{CARD_H, DEAL_ANIM_DURATION, DEAL_CARD_SLIDE};
+use crate::game::table::{HitAnim, HitTarget, SeatId, TablePhase, TableState};
+use crate::tui::card_render::{
+    CARD_H, DEAL_ANIM_DURATION, DEAL_CARD_SLIDE, FLIP_ANIM_DURATION,
+};
 use crate::tui::layout::{compute_layout, compute_table_layout};
 use crate::tui::widgets::{ChipDisplay, HandWidget, PlayerSlotWidget};
 
@@ -276,7 +278,17 @@ fn render_table_status(
 /// Render the dealer's hand for the multiplayer table.
 fn render_table_dealer(frame: &mut Frame, area: &Rect, table: &TableState) {
     let cards = table.dealer_hand.cards();
-    let face_down = if matches!(
+
+    // Flip animation state
+    let flip_progress = table.flip_anim.map(|started| {
+        (started.elapsed().as_secs_f32() / FLIP_ANIM_DURATION.as_secs_f32()).min(1.0)
+    });
+
+    // Face-down logic: hide hole card during PlayerTurn and Dealing.
+    // During flip animation, the flip renderer handles the hole card.
+    let face_down = if table.flip_anim.is_some() && cards.len() >= 2 {
+        vec![] // Flip renderer handles card 1
+    } else if matches!(
         table.phase,
         TablePhase::PlayerTurn { .. } | TablePhase::Dealing
     ) && cards.len() >= 2
@@ -286,13 +298,27 @@ fn render_table_dealer(frame: &mut Frame, area: &Rect, table: &TableState) {
         vec![]
     };
 
-    let value = if face_down.is_empty() {
-        table.dealer_hand.value()
-    } else {
+    // Value: during flip (first half), show only first card's value
+    let value = if let Some(progress) = flip_progress {
+        if progress < 0.5 {
+            HandValue::Value(cards.first().map_or(0, |c| c.rank.value()))
+        } else {
+            table.dealer_hand.value()
+        }
+    } else if !face_down.is_empty() {
         HandValue::Value(cards.first().map_or(0, |c| c.rank.value()))
+    } else {
+        table.dealer_hand.value()
     };
 
     let mut widget = HandWidget::new("Dealer", cards, value).face_down(face_down);
+
+    // Flip animation for hole card
+    if let Some(progress) = flip_progress
+        && cards.len() >= 2
+    {
+        widget = widget.flip_card(1, progress);
+    }
 
     // Deal animation: compute Y offsets for the dealer's cards
     if let Some(deal_started) = table.deal_started {
@@ -301,6 +327,13 @@ fn render_table_dealer(frame: &mut Frame, area: &Rect, table: &TableState) {
         // Dealer's sequence indices: card 0 = num_in_round, card 1 = 2*num_in_round+1
         let seq_indices = vec![in_round_count, 2 * in_round_count + 1];
         widget = widget.y_offsets(deal_y_offsets(deal_started, total_cards, &seq_indices));
+    }
+
+    // Hit animation Y offset for dealer draw cards
+    if let Some(ref hit) = table.hit_anim
+        && hit.target == HitTarget::Dealer
+    {
+        widget = widget.y_offsets(compute_hit_y_offsets(hit, cards.len()));
     }
 
     frame.render_widget(widget, *area);
@@ -373,6 +406,20 @@ fn render_player_slot(
         }
     }
 
+    // Hit animation: slide in the newest card for this player
+    if table.deal_started.is_none()
+        && let Some(ref hit) = table.hit_anim
+        && hit.target == HitTarget::Player(seat_id)
+    {
+        let n = if seat.hands.is_empty() {
+            0
+        } else {
+            let idx = seat.active_hand.min(seat.hands.len() - 1);
+            seat.hands[idx].hand.len()
+        };
+        widget = widget.y_offsets(compute_hit_y_offsets(hit, n));
+    }
+
     frame.render_widget(widget, area);
 }
 
@@ -443,6 +490,20 @@ fn deal_y_offsets(
     sequence_indices: &[usize],
 ) -> Vec<i32> {
     compute_deal_offsets(deal_started.elapsed(), total_cards, sequence_indices)
+}
+
+/// Compute per-card Y offsets for a hit animation.
+///
+/// Only the animated card slides in from above; all others are at y=0.
+fn compute_hit_y_offsets(hit_anim: &HitAnim, num_cards: usize) -> Vec<i32> {
+    let progress =
+        (hit_anim.started.elapsed().as_secs_f32() / DEAL_CARD_SLIDE.as_secs_f32()).min(1.0);
+    let offset = -((CARD_H as f32 * (1.0 - progress)) as i32);
+    let mut offsets = vec![0i32; num_cards];
+    if hit_anim.card_index < num_cards {
+        offsets[hit_anim.card_index] = offset;
+    }
+    offsets
 }
 
 /// Render the controls for the multiplayer table.
@@ -584,5 +645,49 @@ mod tests {
             CARD_H / 2,
             offsets[0]
         );
+    }
+
+    // ── Hit Y-offset tests ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_hit_y_offsets_only_animated_card_nonzero() {
+        let hit = HitAnim {
+            started: Instant::now(),
+            target: HitTarget::Player(0),
+            card_index: 2,
+        };
+        let offsets = compute_hit_y_offsets(&hit, 5);
+        assert_eq!(offsets.len(), 5);
+        assert_eq!(offsets[0], 0);
+        assert_eq!(offsets[1], 0);
+        assert_eq!(offsets[3], 0);
+        assert_eq!(offsets[4], 0);
+        assert!(offsets[2] <= 0, "animated card offset should be <= 0");
+    }
+
+    #[test]
+    fn test_hit_y_offsets_fresh_anim_starts_above() {
+        let hit = HitAnim {
+            started: Instant::now(),
+            target: HitTarget::Dealer,
+            card_index: 0,
+        };
+        let offsets = compute_hit_y_offsets(&hit, 3);
+        assert!(
+            offsets[0] <= -(CARD_H - 1),
+            "fresh hit_anim should start near -CARD_H: got {}",
+            offsets[0]
+        );
+    }
+
+    #[test]
+    fn test_hit_y_offsets_out_of_range_index_safe() {
+        let hit = HitAnim {
+            started: Instant::now(),
+            target: HitTarget::Player(0),
+            card_index: 10,
+        };
+        let offsets = compute_hit_y_offsets(&hit, 3);
+        assert_eq!(offsets, vec![0, 0, 0], "out-of-range index should produce all zeros");
     }
 }

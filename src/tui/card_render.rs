@@ -16,6 +16,8 @@ pub const SHADOW_OFFSET: i32 = 2;
 pub const DEAL_ANIM_DURATION: Duration = Duration::from_millis(500);
 /// Duration for a single card to slide in.
 pub const DEAL_CARD_SLIDE: Duration = Duration::from_millis(120);
+/// Duration of the dealer hole card flip animation.
+pub const FLIP_ANIM_DURATION: Duration = Duration::from_millis(250);
 const SHADOW_ALPHA: u8 = 70;
 
 const CARD_FACE: Color = Color::new(250, 245, 238);
@@ -252,22 +254,81 @@ pub fn hand_pixel_size(n: usize) -> (usize, usize) {
     (w as usize, h as usize)
 }
 
+/// Draw a card mid-flip at the given progress (0.0 = card back, 1.0 = card face).
+///
+/// The effect is a horizontal squeeze: the card narrows to zero width at the
+/// midpoint (progress = 0.5), then widens again. Before the midpoint it shows
+/// the card back; after, the card face.
+pub fn draw_card_flip(
+    fb: &mut PixelBuffer,
+    x: i32,
+    y: i32,
+    card: &Card,
+    progress: f32,
+) {
+    let progress = progress.clamp(0.0, 1.0);
+
+    // Scale factor: 1.0 at edges, 0.0 at midpoint
+    let scale = if progress < 0.5 {
+        1.0 - progress * 2.0
+    } else {
+        (progress - 0.5) * 2.0
+    };
+
+    let visible_w = ((CARD_W as f32) * scale).round() as i32;
+    if visible_w <= 0 {
+        return;
+    }
+
+    let x_offset = (CARD_W - visible_w) / 2;
+
+    // Draw full card into a temporary buffer
+    let full_w = (CARD_W + SHADOW_OFFSET) as usize;
+    let full_h = (CARD_H + SHADOW_OFFSET) as usize;
+    let mut temp = PixelBuffer::new(full_w, full_h);
+
+    if progress < 0.5 {
+        draw_card_back(&mut temp, 0, 0);
+    } else {
+        draw_card_face(&mut temp, 0, 0, card);
+    }
+
+    // Horizontally squeeze: sample source columns into the narrower width
+    for dst_col in 0..visible_w {
+        let src_col = ((dst_col as f32 / scale).round() as i32).min(CARD_W + SHADOW_OFFSET - 1);
+        for row in 0..full_h as i32 {
+            let color = temp.get(src_col as usize, row as usize);
+            if !color.is_transparent() {
+                fb.set(x + x_offset + dst_col, y + row, color);
+            }
+        }
+    }
+}
+
 /// Draw a hand of cards into a pixel buffer.
 ///
 /// Cards are drawn left-to-right with `CARD_OVERLAP` pixel overlap.
 /// Indices in `face_down_indices` are rendered face-down.
 /// Optional `y_offsets` shifts each card vertically (for deal animation).
+/// Optional `flip_card` is `(card_index, progress)` for a flip animation.
 pub fn draw_hand(
     fb: &mut PixelBuffer,
     cards: &[Card],
     face_down_indices: &[usize],
     y_offsets: Option<&[i32]>,
+    flip_card: Option<(usize, f32)>,
 ) {
     for (i, card) in cards.iter().enumerate() {
         let x = i as i32 * (CARD_W - CARD_OVERLAP);
         let y = y_offsets.map_or(0, |o| o.get(i).copied().unwrap_or(0));
         if y <= -(CARD_H + SHADOW_OFFSET) {
             continue; // Fully clipped above viewport
+        }
+        if let Some((flip_idx, progress)) = flip_card
+            && i == flip_idx
+        {
+            draw_card_flip(fb, x, y, card, progress);
+            continue;
         }
         if face_down_indices.contains(&i) {
             draw_card_back(fb, x, y);
@@ -487,7 +548,7 @@ mod tests {
         let cards = [Card::new(Suit::Hearts, Rank::Ace)];
         let (w, h) = hand_pixel_size(1);
         let mut fb = PixelBuffer::new(w, h);
-        draw_hand(&mut fb, &cards, &[], None);
+        draw_hand(&mut fb, &cards, &[], None, None);
         assert!(has_any_pixel(&fb, |p| p == CARD_FACE));
     }
 
@@ -496,7 +557,7 @@ mod tests {
         let cards = [Card::new(Suit::Hearts, Rank::Ace)];
         let (w, h) = hand_pixel_size(1);
         let mut fb = PixelBuffer::new(w, h);
-        draw_hand(&mut fb, &cards, &[0], None);
+        draw_hand(&mut fb, &cards, &[0], None, None);
         // Should have back colors, not face color
         assert!(has_any_pixel(&fb, |p| p == CARD_BACK));
         assert!(!has_any_pixel(&fb, |p| p == CARD_FACE));
@@ -510,7 +571,7 @@ mod tests {
         ];
         let (w, h) = hand_pixel_size(2);
         let mut fb = PixelBuffer::new(w, h);
-        draw_hand(&mut fb, &cards, &[], None);
+        draw_hand(&mut fb, &cards, &[], None, None);
         let non_transparent = count_pixels(&fb, |p| !p.is_transparent());
         assert!(non_transparent > 0);
         // The second card starts at x = CARD_W - CARD_OVERLAP
@@ -529,7 +590,7 @@ mod tests {
         ];
         let (w, h) = hand_pixel_size(2);
         let mut fb = PixelBuffer::new(w, h);
-        draw_hand(&mut fb, &cards, &[1], None); // second card face-down
+        draw_hand(&mut fb, &cards, &[1], None, None); // second card face-down
         // Should have both face and back colors
         assert!(has_any_pixel(&fb, |p| p == CARD_FACE));
         assert!(has_any_pixel(&fb, |p| p == CARD_BACK));
@@ -542,7 +603,7 @@ mod tests {
         let cards = [Card::new(Suit::Hearts, Rank::Ace)];
         let (w, h) = hand_pixel_size(1);
         let mut fb = PixelBuffer::new(w, h);
-        draw_hand(&mut fb, &cards, &[], None);
+        draw_hand(&mut fb, &cards, &[], None, None);
         let count_no_offsets = count_pixels(&fb, |p| !p.is_transparent());
         assert!(count_no_offsets > 0, "should render pixels without offsets");
     }
@@ -554,7 +615,7 @@ mod tests {
         let mut fb = PixelBuffer::new(w, h);
         // y_offset = -(CARD_H + SHADOW_OFFSET) means fully clipped
         let offsets = vec![-(CARD_H + SHADOW_OFFSET)];
-        draw_hand(&mut fb, &cards, &[], Some(&offsets));
+        draw_hand(&mut fb, &cards, &[], Some(&offsets), None);
         let visible = count_pixels(&fb, |p| !p.is_transparent());
         assert_eq!(visible, 0, "fully clipped card should draw nothing");
     }
@@ -565,11 +626,11 @@ mod tests {
         let (w, h) = hand_pixel_size(1);
 
         let mut fb_none = PixelBuffer::new(w, h);
-        draw_hand(&mut fb_none, &cards, &[], None);
+        draw_hand(&mut fb_none, &cards, &[], None, None);
         let count_none = count_pixels(&fb_none, |p| !p.is_transparent());
 
         let mut fb_zero = PixelBuffer::new(w, h);
-        draw_hand(&mut fb_zero, &cards, &[], Some(&[0]));
+        draw_hand(&mut fb_zero, &cards, &[], Some(&[0]), None);
         let count_zero = count_pixels(&fb_zero, |p| !p.is_transparent());
 
         assert_eq!(count_none, count_zero, "y_offset=0 should render same as None");
@@ -581,11 +642,11 @@ mod tests {
         let (w, h) = hand_pixel_size(1);
 
         let mut fb_full = PixelBuffer::new(w, h);
-        draw_hand(&mut fb_full, &cards, &[], Some(&[0]));
+        draw_hand(&mut fb_full, &cards, &[], Some(&[0]), None);
         let count_full = count_pixels(&fb_full, |p| !p.is_transparent());
 
         let mut fb_partial = PixelBuffer::new(w, h);
-        draw_hand(&mut fb_partial, &cards, &[], Some(&[-(CARD_H / 2)]));
+        draw_hand(&mut fb_partial, &cards, &[], Some(&[-(CARD_H / 2)]), None);
         let count_partial = count_pixels(&fb_partial, |p| !p.is_transparent());
 
         assert!(
@@ -593,6 +654,81 @@ mod tests {
             "partial offset should draw fewer pixels: {} vs {}",
             count_partial,
             count_full
+        );
+    }
+
+    // ── Flip animation tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_flip_at_zero_shows_card_back() {
+        let (w, h) = ((CARD_W + SHADOW_OFFSET) as usize, (CARD_H + SHADOW_OFFSET) as usize);
+        let mut fb = PixelBuffer::new(w, h);
+        let card = Card::new(Suit::Hearts, Rank::Ace);
+        draw_card_flip(&mut fb, 0, 0, &card, 0.0);
+        assert!(has_any_pixel(&fb, |p| p == CARD_BACK), "flip at 0.0 should show card back");
+        assert!(!has_any_pixel(&fb, |p| p == CARD_FACE), "flip at 0.0 should not show card face");
+    }
+
+    #[test]
+    fn test_flip_at_half_renders_nothing() {
+        let (w, h) = ((CARD_W + SHADOW_OFFSET) as usize, (CARD_H + SHADOW_OFFSET) as usize);
+        let mut fb = PixelBuffer::new(w, h);
+        let card = Card::new(Suit::Hearts, Rank::Ace);
+        draw_card_flip(&mut fb, 0, 0, &card, 0.5);
+        let visible = count_pixels(&fb, |p| !p.is_transparent());
+        assert_eq!(visible, 0, "flip at 0.5 should render zero-width card");
+    }
+
+    #[test]
+    fn test_flip_at_one_shows_card_face() {
+        let (w, h) = ((CARD_W + SHADOW_OFFSET) as usize, (CARD_H + SHADOW_OFFSET) as usize);
+        let mut fb = PixelBuffer::new(w, h);
+        let card = Card::new(Suit::Hearts, Rank::Ace);
+        draw_card_flip(&mut fb, 0, 0, &card, 1.0);
+        assert!(has_any_pixel(&fb, |p| p == CARD_FACE), "flip at 1.0 should show card face");
+        assert!(!has_any_pixel(&fb, |p| p == CARD_BACK), "flip at 1.0 should not show card back");
+    }
+
+    #[test]
+    fn test_flip_partial_progress_narrower() {
+        let (w, h) = ((CARD_W + SHADOW_OFFSET) as usize, (CARD_H + SHADOW_OFFSET) as usize);
+        let card = Card::new(Suit::Spades, Rank::King);
+
+        let mut fb_full = PixelBuffer::new(w, h);
+        draw_card_flip(&mut fb_full, 0, 0, &card, 0.0);
+        let count_full = count_pixels(&fb_full, |p| !p.is_transparent());
+
+        let mut fb_partial = PixelBuffer::new(w, h);
+        draw_card_flip(&mut fb_partial, 0, 0, &card, 0.25);
+        let count_partial = count_pixels(&fb_partial, |p| !p.is_transparent());
+
+        assert!(
+            count_partial < count_full,
+            "partial flip should render fewer pixels: {} vs {}",
+            count_partial,
+            count_full
+        );
+    }
+
+    #[test]
+    fn test_draw_hand_flip_card_overrides_face_down() {
+        let cards = [
+            Card::new(Suit::Hearts, Rank::Ace),
+            Card::new(Suit::Spades, Rank::King),
+        ];
+        let (w, h) = hand_pixel_size(2);
+
+        // Without flip_card: second card is face-down (back)
+        let mut fb_back = PixelBuffer::new(w, h);
+        draw_hand(&mut fb_back, &cards, &[1], None, None);
+        assert!(has_any_pixel(&fb_back, |p| p == CARD_BACK), "face-down card should show back");
+
+        // With flip_card at progress=1.0: second card shows face via flip renderer
+        let mut fb_flip = PixelBuffer::new(w, h);
+        draw_hand(&mut fb_flip, &cards, &[1], None, Some((1, 1.0)));
+        assert!(
+            !has_any_pixel(&fb_flip, |p| p == CARD_BACK),
+            "flip_card at 1.0 should override face-down, no back pixels"
         );
     }
 }

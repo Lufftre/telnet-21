@@ -32,6 +32,8 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         deck: Deck::from_cards(cards),
         message: None,
         deal_started: None,
+        hit_anim: None,
+        flip_anim: None,
     }
 }
 

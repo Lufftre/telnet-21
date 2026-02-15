@@ -18,6 +18,7 @@ pub struct HandWidget<'a> {
     face_down_indices: Vec<usize>,
     highlight: bool,
     y_offsets: Option<Vec<i32>>,
+    flip_card: Option<(usize, f32)>,
 }
 
 impl<'a> HandWidget<'a> {
@@ -29,7 +30,13 @@ impl<'a> HandWidget<'a> {
             face_down_indices: Vec::new(),
             highlight: false,
             y_offsets: None,
+            flip_card: None,
         }
+    }
+
+    pub fn flip_card(mut self, index: usize, progress: f32) -> Self {
+        self.flip_card = Some((index, progress));
+        self
     }
 
     pub fn face_down(mut self, indices: Vec<usize>) -> Self {
@@ -88,6 +95,7 @@ impl Widget for HandWidget<'_> {
             self.cards,
             &self.face_down_indices,
             self.y_offsets.as_deref(),
+            self.flip_card,
         );
 
         let card_area = Rect {
@@ -165,6 +173,8 @@ pub struct PlayerSlotWidget<'a> {
     active_hand_idx: usize,
     /// Per-card Y offsets for deal animation.
     y_offsets: Option<Vec<i32>>,
+    /// Flip animation for a specific card: (card_index, progress 0.0..1.0).
+    flip_card: Option<(usize, f32)>,
 }
 
 impl<'a> PlayerSlotWidget<'a> {
@@ -195,11 +205,17 @@ impl<'a> PlayerSlotWidget<'a> {
             hand_count,
             active_hand_idx,
             y_offsets: None,
+            flip_card: None,
         }
     }
 
     pub fn y_offsets(mut self, offsets: Vec<i32>) -> Self {
         self.y_offsets = Some(offsets);
+        self
+    }
+
+    pub fn flip_card(mut self, index: usize, progress: f32) -> Self {
+        self.flip_card = Some((index, progress));
         self
     }
 }
@@ -261,6 +277,7 @@ impl Widget for PlayerSlotWidget<'_> {
                         self.cards,
                         &[],
                         self.y_offsets.as_deref(),
+                        self.flip_card,
                     );
                     let card_rows = ph.div_ceil(2) as u16;
                     let avail = (max_y - y).min(card_rows);

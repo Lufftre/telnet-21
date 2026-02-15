@@ -1,15 +1,17 @@
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rand::SeedableRng;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Sleep;
 
 use crate::common::config::ServerConfig;
 use crate::game::table::{
-    complete_deal, join_table, leave_table, process_table_action, SeatId, TableAction,
-    TablePhase, TableState,
+    complete_deal, complete_dealer_flip, dealer_draw_one, join_table, leave_table,
+    process_table_action, resolve_round_mp, HitTarget, SeatId, TableAction, TablePhase, TableState,
 };
-use crate::tui::card_render::DEAL_ANIM_DURATION;
+use crate::tui::card_render::{DEAL_ANIM_DURATION, DEAL_CARD_SLIDE, FLIP_ANIM_DURATION};
 
 /// Commands sent from sessions to the table actor.
 pub enum TableCommand {
@@ -78,6 +80,47 @@ pub fn spawn_table_actor(config: ServerConfig) -> TableHandle {
     }
 }
 
+/// What type of animation completion is pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnimPending {
+    None,
+    /// Deal animation complete (500ms) — call complete_deal().
+    CompleteDeal,
+    /// Player hit animation complete (120ms) — clear hit_anim.
+    ClearHitAnim,
+    /// Dealer flip animation complete (250ms) — reveal hole card, start draws.
+    DealerFlip,
+    /// Dealer hit animation complete (120ms) — clear hit_anim, check for more draws.
+    DealerHit,
+}
+
+/// Check table state and arm the animation timer if needed.
+///
+/// Priority: deal > hit > flip. Only schedules if nothing is pending.
+fn schedule_anim(
+    table: &TableState,
+    timer: Pin<&mut Sleep>,
+    pending: &mut AnimPending,
+) {
+    if !matches!(pending, AnimPending::None) {
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    if table.deal_started.is_some() {
+        timer.reset(now + DEAL_ANIM_DURATION);
+        *pending = AnimPending::CompleteDeal;
+    } else if let Some(ref hit) = table.hit_anim {
+        timer.reset(now + DEAL_CARD_SLIDE);
+        *pending = match hit.target {
+            HitTarget::Dealer => AnimPending::DealerHit,
+            HitTarget::Player(_) => AnimPending::ClearHitAnim,
+        };
+    } else if table.flip_anim.is_some() {
+        timer.reset(now + FLIP_ANIM_DURATION);
+        *pending = AnimPending::DealerFlip;
+    }
+}
+
 /// The table actor's main loop.
 ///
 /// Processes commands one at a time (no locks needed), then broadcasts
@@ -90,9 +133,9 @@ async fn table_actor_loop(
 ) {
     let mut rng = rand::rngs::StdRng::from_os_rng();
 
-    let deal_timer = tokio::time::sleep(Duration::MAX);
-    tokio::pin!(deal_timer);
-    let mut deal_timer_active = false;
+    let anim_timer = tokio::time::sleep(Duration::MAX);
+    tokio::pin!(anim_timer);
+    let mut anim_pending = AnimPending::None;
 
     loop {
         tokio::select! {
@@ -120,19 +163,36 @@ async fn table_actor_loop(
                 }
                 // Broadcast updated state to all sessions
                 let _ = state_tx.send(Arc::new(table.clone()));
-
-                // Start deal animation timer if we just entered Dealing phase
-                if table.phase == TablePhase::Dealing && !deal_timer_active {
-                    deal_timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + DEAL_ANIM_DURATION);
-                    deal_timer_active = true;
-                }
+                schedule_anim(&table, anim_timer.as_mut(), &mut anim_pending);
             }
-            _ = &mut deal_timer, if deal_timer_active => {
-                deal_timer_active = false;
-                complete_deal(&mut table);
+            _ = &mut anim_timer, if !matches!(anim_pending, AnimPending::None) => {
+                match std::mem::replace(&mut anim_pending, AnimPending::None) {
+                    AnimPending::CompleteDeal => {
+                        complete_deal(&mut table);
+                    }
+                    AnimPending::ClearHitAnim => {
+                        table.hit_anim = None;
+                    }
+                    AnimPending::DealerFlip => {
+                        if table.phase == TablePhase::DealerTurn {
+                            complete_dealer_flip(&mut table);
+                            if !dealer_draw_one(&mut table) {
+                                resolve_round_mp(&mut table);
+                            }
+                        }
+                    }
+                    AnimPending::DealerHit => {
+                        if table.phase == TablePhase::DealerTurn {
+                            table.hit_anim = None;
+                            if !dealer_draw_one(&mut table) {
+                                resolve_round_mp(&mut table);
+                            }
+                        }
+                    }
+                    AnimPending::None => unreachable!(),
+                }
                 let _ = state_tx.send(Arc::new(table.clone()));
+                schedule_anim(&table, anim_timer.as_mut(), &mut anim_pending);
             }
         }
     }

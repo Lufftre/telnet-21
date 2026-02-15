@@ -8,6 +8,22 @@ use crate::game::state::RoundResult;
 pub const MAX_SEATS: usize = 5;
 pub type SeatId = usize;
 
+/// Identifies the target of a hit animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitTarget {
+    Player(SeatId),
+    Dealer,
+}
+
+/// State for an in-progress hit (card slide-in) animation.
+#[derive(Debug, Clone)]
+pub struct HitAnim {
+    pub started: std::time::Instant,
+    pub target: HitTarget,
+    /// Index of the card being animated within the target's hand.
+    pub card_index: usize,
+}
+
 /// Phase of a multiplayer round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TablePhase {
@@ -87,6 +103,10 @@ pub struct TableState {
     pub message: Option<String>,
     /// Set when cards are dealt; cleared when animation completes.
     pub deal_started: Option<std::time::Instant>,
+    /// Set when a hit/draw card is animating (slide-in from above).
+    pub hit_anim: Option<HitAnim>,
+    /// Set when the dealer's hole card is flipping (horizontal squeeze).
+    pub flip_anim: Option<std::time::Instant>,
 }
 
 impl TableState {
@@ -99,7 +119,14 @@ impl TableState {
             deck: Deck::from_cards(vec![]),
             message: None,
             deal_started: None,
+            hit_anim: None,
+            flip_anim: None,
         }
+    }
+
+    /// True if any animation (deal, hit, or flip) is currently in progress.
+    pub fn is_animating(&self) -> bool {
+        self.deal_started.is_some() || self.hit_anim.is_some() || self.flip_anim.is_some()
     }
 
     /// Count of occupied seats.
@@ -261,7 +288,7 @@ pub fn leave_table(table: &mut TableState, seat: SeatId, rng: &mut impl rand::Rn
                     if all_bust {
                         resolve_round_mp(table);
                     } else {
-                        play_dealer_mp(table);
+                        begin_dealer_turn(table);
                     }
                 }
             }
@@ -280,6 +307,8 @@ fn reset_table(table: &mut TableState) {
     table.dealer_hand = Hand::new();
     table.message = None;
     table.deal_started = None;
+    table.hit_anim = None;
+    table.flip_anim = None;
     // If any players still seated, mark them not in round
     for player in table.seats.iter_mut().flatten() {
         player.in_round = false;
@@ -443,6 +472,13 @@ fn hit(table: &mut TableState, seat: SeatId) -> Result<(), GameError> {
         .expect("validated by is_valid_table_action");
     hand.hand.push(card);
 
+    let card_index = hand.hand.len() - 1;
+    table.hit_anim = Some(HitAnim {
+        started: std::time::Instant::now(),
+        target: HitTarget::Player(seat),
+        card_index,
+    });
+
     if hand.hand.is_bust() {
         advance_seat_hand(table, seat);
     } else if hand.hand.value() == HandValue::Value(21) {
@@ -485,11 +521,20 @@ fn double_down(table: &mut TableState, seat: SeatId) -> Result<(), GameError> {
     let hand = player.active_hand_mut().expect("hand exists");
     hand.hand.push(card);
 
+    let card_index = hand.hand.len() - 1;
+    table.hit_anim = Some(HitAnim {
+        started: std::time::Instant::now(),
+        target: HitTarget::Player(seat),
+        card_index,
+    });
+
     advance_seat_hand(table, seat);
     Ok(())
 }
 
 fn split(table: &mut TableState, seat: SeatId) -> Result<(), GameError> {
+    table.hit_anim = None;
+
     let player = table.seats[seat]
         .as_mut()
         .ok_or(GameError::InvalidSeat(seat))?;
@@ -586,7 +631,7 @@ fn advance_seat_hand(table: &mut TableState, seat: SeatId) {
             if all_bust {
                 resolve_round_mp(table);
             } else {
-                play_dealer_mp(table);
+                begin_dealer_turn(table);
             }
         }
     }
@@ -686,17 +731,58 @@ pub fn complete_deal(table: &mut TableState) {
     }
 }
 
-/// Dealer draws to 17+.
-fn play_dealer_mp(table: &mut TableState) {
+/// Begin the dealer's turn: set phase and start flip animation.
+///
+/// The table actor drives the rest step-by-step via timers.
+pub fn begin_dealer_turn(table: &mut TableState) {
     table.phase = TablePhase::DealerTurn;
+    table.hit_anim = None;
+    table.flip_anim = Some(std::time::Instant::now());
+}
+
+/// Clear the flip animation (called when the flip timer fires).
+pub fn complete_dealer_flip(table: &mut TableState) {
+    table.flip_anim = None;
+}
+
+/// Draw one card for the dealer if needed.
+///
+/// Returns `true` if a card was drawn (`hit_anim` is set),
+/// `false` if the dealer stands or busts.
+pub fn dealer_draw_one(table: &mut TableState) -> bool {
+    match table.dealer_hand.value() {
+        HandValue::Value(v) if v < DEALER_STAND_VALUE => {
+            if let Some(card) = table.deck.draw() {
+                table.dealer_hand.push(card);
+                let card_index = table.dealer_hand.len() - 1;
+                table.hit_anim = Some(HitAnim {
+                    started: std::time::Instant::now(),
+                    target: HitTarget::Dealer,
+                    card_index,
+                });
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Complete the dealer's turn synchronously: flip, draw to 17+, resolve.
+///
+/// Equivalent to what the table actor does step-by-step with timers.
+pub fn complete_dealer_turn(table: &mut TableState) {
+    if table.phase != TablePhase::DealerTurn {
+        return;
+    }
+    table.flip_anim = None;
+    table.hit_anim = None;
 
     loop {
-        let value = table.dealer_hand.value();
-        match value {
+        match table.dealer_hand.value() {
             HandValue::Value(v) if v < DEALER_STAND_VALUE => {
-                if let Some(card) = table.deck.draw() {
-                    table.dealer_hand.push(card);
-                } else {
+                if table.deck.draw().map(|c| table.dealer_hand.push(c)).is_none() {
                     break;
                 }
             }
@@ -708,7 +794,7 @@ fn play_dealer_mp(table: &mut TableState) {
 }
 
 /// Resolve all hands against the dealer. Calculate payouts for each player.
-fn resolve_round_mp(table: &mut TableState) {
+pub fn resolve_round_mp(table: &mut TableState) {
     table.phase = TablePhase::Resolution;
 
     let dealer_value = table.dealer_hand.value();
@@ -829,6 +915,8 @@ mod tests {
             deck: Deck::from_cards(cards),
             message: None,
             deal_started: None,
+            hit_anim: None,
+            flip_anim: None,
         }
     }
 
@@ -1026,7 +1114,7 @@ mod tests {
 
     #[test]
     fn test_stand_advances_to_dealer() {
-        // Single player: stand → dealer plays → resolution
+        // Single player: stand → dealer turn → resolution
         let deck = [
             c(Rank::King), c(Rank::King), c(Rank::Nine), c(Rank::Eight),
         ];
@@ -1038,6 +1126,8 @@ mod tests {
         complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
 
+        assert_eq!(table.phase, TablePhase::DealerTurn);
+        complete_dealer_turn(&mut table);
         assert_eq!(table.phase, TablePhase::Resolution);
     }
 
@@ -1149,6 +1239,8 @@ mod tests {
         complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
 
+        assert_eq!(table.phase, TablePhase::DealerTurn);
+        complete_dealer_turn(&mut table);
         assert_eq!(table.phase, TablePhase::Resolution);
 
         process_table_action(&mut table, 0, TableAction::ReadyForNextRound, &mut rng).unwrap();
@@ -1178,6 +1270,8 @@ mod tests {
         process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
         process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
 
+        assert_eq!(table.phase, TablePhase::DealerTurn);
+        complete_dealer_turn(&mut table);
         assert_eq!(table.phase, TablePhase::Resolution);
 
         // Alice readies, but Bob hasn't
@@ -1207,6 +1301,8 @@ mod tests {
         complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::DoubleDown, &mut rng).unwrap();
 
+        assert_eq!(table.phase, TablePhase::DealerTurn);
+        complete_dealer_turn(&mut table);
         assert_eq!(table.phase, TablePhase::Resolution);
         let alice = table.seats[0].as_ref().unwrap();
         assert_eq!(alice.hands[0].bet, 200);
@@ -1344,5 +1440,282 @@ mod tests {
         // Leaving as last player triggers reset_table
         leave_table(&mut table, 0, &mut rng);
         assert!(table.deal_started.is_none(), "reset_table should clear deal_started");
+    }
+
+    // -- Hit animation state --
+
+    #[test]
+    fn test_hit_sets_hit_anim_correctly() {
+        // Player: 5+6=11, hits 2 -> 13 (no bust, no 21)
+        let mut table = table_with_deck(&[
+            c(Rank::Five), c(Rank::King), c(Rank::Six), c(Rank::Eight),
+            c(Rank::Two),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+
+        assert!(table.hit_anim.is_none(), "no hit_anim before hit");
+        process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
+
+        let anim = table.hit_anim.as_ref().expect("hit_anim should be set after hit");
+        assert_eq!(anim.target, HitTarget::Player(0));
+        assert_eq!(anim.card_index, 2);
+    }
+
+    #[test]
+    fn test_successive_hits_update_card_index() {
+        // Player: 3+4=7, hits 2->9, hits 2->11
+        let mut table = table_with_deck(&[
+            c(Rank::Three), c(Rank::King), c(Rank::Four), c(Rank::Eight),
+            c(Rank::Two), c(Rank::Two),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+
+        process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
+        assert_eq!(table.hit_anim.as_ref().unwrap().card_index, 2);
+
+        process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
+        assert_eq!(table.hit_anim.as_ref().unwrap().card_index, 3);
+    }
+
+    #[test]
+    fn test_double_down_sets_hit_anim() {
+        // P0: 5+6=11 (double candidate), P1: 8+9=17
+        let mut table = table_with_deck(&[
+            c(Rank::Five), c(Rank::Eight), c(Rank::Seven),
+            c(Rank::Six),  c(Rank::Nine),  c(Rank::King),
+            c(Rank::King),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        join_table(&mut table, "Bob".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+
+        process_table_action(&mut table, 0, TableAction::DoubleDown, &mut rng).unwrap();
+
+        let anim = table.hit_anim.as_ref().expect("hit_anim should be set after double down");
+        assert_eq!(anim.target, HitTarget::Player(0));
+        assert_eq!(anim.card_index, 2);
+    }
+
+    #[test]
+    fn test_split_clears_hit_anim() {
+        // Player: 8+8 = pair, can split
+        let mut table = table_with_deck(&[
+            c(Rank::Eight), c(Rank::King), c(Rank::Eight), c(Rank::Seven),
+            c(Rank::Five), c(Rank::Six),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+
+        // Inject a stale hit_anim to verify split clears it
+        table.hit_anim = Some(HitAnim {
+            started: std::time::Instant::now(),
+            target: HitTarget::Player(0),
+            card_index: 1,
+        });
+
+        process_table_action(&mut table, 0, TableAction::Split, &mut rng).unwrap();
+        assert!(table.hit_anim.is_none(), "split should clear hit_anim");
+    }
+
+    #[test]
+    fn test_hit_bust_preserves_hit_anim() {
+        // Player: K+Q=20, hits 5 -> 25 bust. All bust -> resolve (no dealer turn)
+        let mut table = table_with_deck(&[
+            c(Rank::King), c(Rank::Seven), c(Rank::Queen), c(Rank::Nine),
+            c(Rank::Five),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+        process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
+
+        assert_eq!(table.phase, TablePhase::Resolution);
+        assert!(table.hit_anim.is_some(), "hit_anim preserved when all bust");
+    }
+
+    // -- Dealer turn step-by-step --
+
+    #[test]
+    fn test_begin_dealer_turn_sets_phase_and_flip() {
+        let mut table = table_with_deck(&[
+            c(Rank::King), c(Rank::Seven), c(Rank::Nine), c(Rank::Six),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+
+        // Inject a hit_anim to verify begin_dealer_turn clears it
+        table.hit_anim = Some(HitAnim {
+            started: std::time::Instant::now(),
+            target: HitTarget::Player(0),
+            card_index: 1,
+        });
+
+        process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+
+        assert_eq!(table.phase, TablePhase::DealerTurn);
+        assert!(table.hit_anim.is_none(), "begin_dealer_turn clears hit_anim");
+        assert!(table.flip_anim.is_some(), "begin_dealer_turn sets flip_anim");
+    }
+
+    #[test]
+    fn test_complete_dealer_flip_clears_flip_anim() {
+        let mut table = table_with_deck(&[
+            c(Rank::King), c(Rank::Seven), c(Rank::Nine), c(Rank::Six),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+        process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+
+        assert!(table.flip_anim.is_some());
+        complete_dealer_flip(&mut table);
+        assert!(table.flip_anim.is_none());
+    }
+
+    #[test]
+    fn test_dealer_draw_one_draws_under_17() {
+        let mut table = TableState::new();
+        table.phase = TablePhase::DealerTurn;
+        table.dealer_hand = Hand::new();
+        table.dealer_hand.push(c(Rank::Seven));
+        table.dealer_hand.push(c(Rank::Six));
+        table.deck = Deck::from_cards(vec![c(Rank::Two); 15]);
+
+        let drew = dealer_draw_one(&mut table);
+        assert!(drew, "dealer should draw when hand < 17");
+        assert_eq!(table.dealer_hand.len(), 3);
+
+        let anim = table.hit_anim.as_ref().expect("hit_anim set after dealer draw");
+        assert_eq!(anim.target, HitTarget::Dealer);
+        assert_eq!(anim.card_index, 2);
+    }
+
+    #[test]
+    fn test_dealer_draw_one_stands_at_17() {
+        let mut table = TableState::new();
+        table.phase = TablePhase::DealerTurn;
+        table.dealer_hand = Hand::new();
+        table.dealer_hand.push(c(Rank::King));
+        table.dealer_hand.push(c(Rank::Seven));
+        table.deck = Deck::from_cards(vec![c(Rank::Two); 15]);
+
+        let drew = dealer_draw_one(&mut table);
+        assert!(!drew, "dealer should not draw when hand >= 17");
+        assert_eq!(table.dealer_hand.len(), 2);
+        assert!(table.hit_anim.is_none());
+    }
+
+    #[test]
+    fn test_dealer_draw_one_does_not_draw_when_bust() {
+        let mut table = TableState::new();
+        table.phase = TablePhase::DealerTurn;
+        table.dealer_hand = Hand::new();
+        table.dealer_hand.push(c(Rank::King));
+        table.dealer_hand.push(c(Rank::Queen));
+        table.dealer_hand.push(c(Rank::Five));
+        table.deck = Deck::from_cards(vec![c(Rank::Two); 15]);
+
+        let drew = dealer_draw_one(&mut table);
+        assert!(!drew, "dealer should not draw when bust");
+        assert_eq!(table.dealer_hand.len(), 3);
+    }
+
+    #[test]
+    fn test_full_dealer_step_by_step_sequence() {
+        // Player K+9=19 stands. Dealer 7+6=13, draws 3->16, draws 2->18.
+        let mut table = table_with_deck(&[
+            c(Rank::King), c(Rank::Seven),
+            c(Rank::Nine), c(Rank::Six),
+            c(Rank::Three), c(Rank::Two),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
+        process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
+
+        // Step 1: begin_dealer_turn was called automatically
+        assert_eq!(table.phase, TablePhase::DealerTurn);
+        assert!(table.flip_anim.is_some());
+
+        // Step 2: complete flip
+        complete_dealer_flip(&mut table);
+        assert!(table.flip_anim.is_none());
+
+        // Step 3: dealer draws (13 < 17)
+        assert!(dealer_draw_one(&mut table));
+        assert_eq!(table.hit_anim.as_ref().unwrap().target, HitTarget::Dealer);
+        table.hit_anim = None;
+
+        // Step 4: dealer draws again (16 < 17)
+        assert!(dealer_draw_one(&mut table));
+        table.hit_anim = None;
+
+        // Step 5: dealer stands (18 >= 17)
+        assert!(!dealer_draw_one(&mut table));
+
+        // Step 6: resolve
+        resolve_round_mp(&mut table);
+        assert_eq!(table.phase, TablePhase::Resolution);
+
+        // Player 19 vs dealer 18 -> Win
+        let alice = table.seats[0].as_ref().unwrap();
+        assert_eq!(alice.results, vec![RoundResult::Win]);
+    }
+
+    // -- is_animating --
+
+    #[test]
+    fn test_is_animating_false_when_fresh() {
+        let table = TableState::new();
+        assert!(!table.is_animating());
+    }
+
+    #[test]
+    fn test_is_animating_true_with_hit_anim() {
+        let mut table = TableState::new();
+        table.hit_anim = Some(HitAnim {
+            started: std::time::Instant::now(),
+            target: HitTarget::Dealer,
+            card_index: 0,
+        });
+        assert!(table.is_animating());
+    }
+
+    #[test]
+    fn test_is_animating_true_with_flip_anim() {
+        let mut table = TableState::new();
+        table.flip_anim = Some(std::time::Instant::now());
+        assert!(table.is_animating());
+    }
+
+    #[test]
+    fn test_is_animating_true_with_deal_started() {
+        let mut table = TableState::new();
+        table.deal_started = Some(std::time::Instant::now());
+        assert!(table.is_animating());
     }
 }
