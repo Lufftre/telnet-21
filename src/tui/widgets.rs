@@ -17,6 +17,7 @@ pub struct HandWidget<'a> {
     value: HandValue,
     face_down_indices: Vec<usize>,
     highlight: bool,
+    is_soft: bool,
     y_offsets: Option<Vec<i32>>,
     flip_card: Option<(usize, f32)>,
 }
@@ -29,6 +30,7 @@ impl<'a> HandWidget<'a> {
             value,
             face_down_indices: Vec::new(),
             highlight: false,
+            is_soft: false,
             y_offsets: None,
             flip_card: None,
         }
@@ -46,6 +48,11 @@ impl<'a> HandWidget<'a> {
 
     pub fn highlight(mut self, highlight: bool) -> Self {
         self.highlight = highlight;
+        self
+    }
+
+    pub fn soft(mut self, is_soft: bool) -> Self {
+        self.is_soft = is_soft;
         self
     }
 
@@ -69,6 +76,7 @@ impl Widget for HandWidget<'_> {
 
         // Render label line
         let value_str = match self.value {
+            HandValue::Value(v) if self.is_soft => format!(" (Soft {})", v),
             HandValue::Value(v) => format!(" ({})", v),
             HandValue::Bust => " (BUST)".to_string(),
         };
@@ -136,6 +144,102 @@ impl Widget for ChipDisplay {
     }
 }
 
+/// A modal overlay for placing bets, rendered centered on the screen.
+pub struct BettingModal<'a> {
+    chips: u32,
+    bet_input: &'a str,
+    min_bet: u32,
+    max_bet: u32,
+}
+
+impl<'a> BettingModal<'a> {
+    pub fn new(chips: u32, bet_input: &'a str, min_bet: u32, max_bet: u32) -> Self {
+        Self {
+            chips,
+            bet_input,
+            min_bet,
+            max_bet,
+        }
+    }
+}
+
+impl Widget for BettingModal<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(Span::styled(
+                " Place Your Bet ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+
+        let inner = block.inner(area);
+        block.render(area, buf);
+
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        let mut y = inner.y;
+        let max_y = inner.y + inner.height;
+
+        // Blank line
+        y += 1;
+
+        // Chips line
+        if y < max_y {
+            let line = Line::from(Span::styled(
+                format!("  Chips: ${}", self.chips),
+                Style::default().fg(Color::White),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Blank line
+        y += 1;
+
+        // Bet input line
+        if y < max_y {
+            let input_text = if self.bet_input.is_empty() {
+                "  Bet: $_".to_string()
+            } else {
+                format!("  Bet: ${}_", self.bet_input)
+            };
+            let line = Line::from(Span::styled(
+                input_text,
+                Style::default().fg(Color::Yellow),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Blank line
+        y += 1;
+
+        // Min/Max line
+        if y < max_y {
+            let line = Line::from(Span::styled(
+                format!("  Min: ${}  Max: ${}", self.min_bet, self.max_bet),
+                Style::default().fg(Color::DarkGray),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Enter to confirm
+        if y < max_y {
+            let line = Line::from(Span::styled(
+                "  Enter to confirm",
+                Style::default().fg(Color::DarkGray),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+        }
+    }
+}
+
 /// Format cards as compact text for narrow slots.
 ///
 /// Uses `Card::Display` which produces `"A♥"`, `"10♠"`, etc.
@@ -171,6 +275,10 @@ pub struct PlayerSlotWidget<'a> {
     hand_count: usize,
     /// Active hand index (for split indicator).
     active_hand_idx: usize,
+    /// True if the current hand is soft (ace counted as 11).
+    is_soft: bool,
+    /// Per-hand bet amounts for result badge chip deltas.
+    hand_bets: Vec<u32>,
     /// Per-card Y offsets for deal animation.
     y_offsets: Option<Vec<i32>>,
     /// Flip animation for a specific card: (card_index, progress 0.0..1.0).
@@ -204,9 +312,21 @@ impl<'a> PlayerSlotWidget<'a> {
             status,
             hand_count,
             active_hand_idx,
+            is_soft: false,
+            hand_bets: Vec::new(),
             y_offsets: None,
             flip_card: None,
         }
+    }
+
+    pub fn soft(mut self, is_soft: bool) -> Self {
+        self.is_soft = is_soft;
+        self
+    }
+
+    pub fn hand_bets(mut self, bets: Vec<u32>) -> Self {
+        self.hand_bets = bets;
+        self
     }
 
     pub fn y_offsets(mut self, offsets: Vec<i32>) -> Self {
@@ -294,6 +414,7 @@ impl Widget for PlayerSlotWidget<'_> {
                 // Compact text rendering
                 let card_text = format_cards_text(self.cards);
                 let value_str = match self.value {
+                    HandValue::Value(v) if self.is_soft => format!(" (Soft {})", v),
                     HandValue::Value(v) => format!(" ({})", v),
                     HandValue::Bust => " (BUST)".to_string(),
                 };
@@ -329,6 +450,7 @@ impl Widget for PlayerSlotWidget<'_> {
         // Value line (only for pixel-art mode since text mode includes it inline)
         if !self.cards.is_empty() && inner.width >= 23 && y < max_y {
             let value_str = match self.value {
+                HandValue::Value(v) if self.is_soft => format!("(Soft {})", v),
                 HandValue::Value(v) => format!("({})", v),
                 HandValue::Bust => "(BUST)".to_string(),
             };
@@ -353,22 +475,43 @@ impl Widget for PlayerSlotWidget<'_> {
             y += 1;
         }
 
-        // Results
+        // Results with colored background badges and chip deltas
         if !self.results.is_empty() && y < max_y {
-            let spans: Vec<Span> = self
-                .results
-                .iter()
-                .map(|r| {
-                    let (text, color) = match r {
-                        RoundResult::Win => ("Win", Color::Green),
-                        RoundResult::Blackjack => ("BJ!", Color::Yellow),
-                        RoundResult::Lose => ("Lose", Color::Red),
-                        RoundResult::Push => ("Push", Color::DarkGray),
-                        RoundResult::Bust => ("Bust", Color::Red),
-                    };
-                    Span::styled(text, Style::default().fg(color))
-                })
-                .collect();
+            let mut spans: Vec<Span> = Vec::new();
+            for (i, r) in self.results.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(" "));
+                }
+                let bet = self.hand_bets.get(i).copied().unwrap_or(0);
+                let (label, delta, style) = match r {
+                    RoundResult::Win => (
+                        "WIN",
+                        format!("+${bet}"),
+                        Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
+                    ),
+                    RoundResult::Blackjack => (
+                        "BJ!",
+                        format!("+${}", bet * 3 / 2),
+                        Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    ),
+                    RoundResult::Lose => (
+                        "LOSE",
+                        format!("-${bet}"),
+                        Style::default().fg(Color::White).bg(Color::Red),
+                    ),
+                    RoundResult::Bust => (
+                        "BUST",
+                        format!("-${bet}"),
+                        Style::default().fg(Color::White).bg(Color::Red),
+                    ),
+                    RoundResult::Push => (
+                        "PUSH",
+                        "$0".to_string(),
+                        Style::default().fg(Color::White).bg(Color::DarkGray),
+                    ),
+                };
+                spans.push(Span::styled(format!(" {label} {delta} "), style));
+            }
             let line = Line::from(spans);
             buf.set_line(inner.x, y, &line, inner.width);
             y += 1;

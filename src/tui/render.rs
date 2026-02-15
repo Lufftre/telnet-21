@@ -2,9 +2,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 use ratatui::Frame;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::game::hand::HandValue;
 use crate::game::state::{GamePhase, GameState};
@@ -13,7 +13,7 @@ use crate::tui::card_render::{
     CARD_H, DEAL_ANIM_DURATION, DEAL_CARD_SLIDE, FLIP_ANIM_DURATION,
 };
 use crate::tui::layout::{compute_layout, compute_table_layout};
-use crate::tui::widgets::{ChipDisplay, HandWidget, PlayerSlotWidget};
+use crate::tui::widgets::{BettingModal, ChipDisplay, HandWidget, PlayerSlotWidget};
 
 /// Render the full game state to a ratatui frame.
 pub fn render_game(frame: &mut Frame, state: &GameState, bet_input: &str) {
@@ -203,6 +203,30 @@ pub fn render_table(
     }
 }
 
+/// Compute a centered rectangle within an area.
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    Rect::new(
+        area.x + (area.width.saturating_sub(width)) / 2,
+        area.y + (area.height.saturating_sub(height)) / 2,
+        width.min(area.width),
+        height.min(area.height),
+    )
+}
+
+/// Render the betting modal as a centered overlay.
+pub fn render_betting_modal(
+    frame: &mut Frame,
+    area: Rect,
+    chips: u32,
+    bet_input: &str,
+    min_bet: u32,
+    max_bet: u32,
+) {
+    let modal = centered_rect(28, 9, area);
+    frame.render_widget(Clear, modal);
+    frame.render_widget(BettingModal::new(chips, bet_input, min_bet, max_bet), modal);
+}
+
 /// Render the status bar for the multiplayer table.
 fn render_table_status(
     frame: &mut Frame,
@@ -311,7 +335,14 @@ fn render_table_dealer(frame: &mut Frame, area: &Rect, table: &TableState) {
         table.dealer_hand.value()
     };
 
-    let mut widget = HandWidget::new("Dealer", cards, value).face_down(face_down);
+    // Soft indicator: only when full hand is visible
+    let is_soft = face_down.is_empty()
+        && !flip_progress.is_some_and(|p| p < 0.5)
+        && table.dealer_hand.is_soft();
+
+    let mut widget = HandWidget::new("Dealer", cards, value)
+        .face_down(face_down)
+        .soft(is_soft);
 
     // Flip animation for hole card
     if let Some(progress) = flip_progress
@@ -354,8 +385,8 @@ fn render_player_slot(
         TablePhase::PlayerTurn { active_seat } if active_seat == seat_id
     );
 
-    let (cards, value, hand_count, active_hand_idx) = if seat.hands.is_empty() {
-        (&[] as &[_], HandValue::Value(0), 0, 0)
+    let (cards, value, hand_count, active_hand_idx, is_soft) = if seat.hands.is_empty() {
+        (&[] as &[_], HandValue::Value(0), 0, 0, false)
     } else {
         let idx = seat.active_hand.min(seat.hands.len() - 1);
         let hand = &seat.hands[idx];
@@ -364,10 +395,12 @@ fn render_player_slot(
             hand.hand.value(),
             seat.hands.len(),
             idx,
+            hand.hand.is_soft(),
         )
     };
 
     let bet: u32 = seat.hands.iter().map(|h| h.bet).sum();
+    let hand_bets: Vec<u32> = seat.hands.iter().map(|h| h.bet).collect();
     let status = compute_seat_status(&table.phase, seat, is_active);
 
     let mut widget = PlayerSlotWidget::new(
@@ -382,7 +415,9 @@ fn render_player_slot(
         &status,
         hand_count,
         active_hand_idx,
-    );
+    )
+    .soft(is_soft)
+    .hand_bets(hand_bets);
 
     // Deal animation: compute Y offsets for this player's cards
     if let Some(deal_started) = table.deal_started {
@@ -528,29 +563,49 @@ fn render_table_controls(
                 format!("Enter: confirm bet (${bet_input}) | Backspace: delete | (q)uit")
             }
         }
-        TablePhase::PlayerTurn { active_seat } => {
-            if *active_seat == my_seat {
-                let my_state = &table.seats[my_seat];
-                let mut acts = vec!["(h)it", "(s)tand"];
-                if let Some(seat) = my_state
-                    && let Some(h) = seat.active_hand()
-                {
-                    if h.hand.len() == 2 && seat.chips >= h.bet {
-                        acts.push("(d)ouble");
-                    }
-                    if h.hand.can_split() && seat.chips >= h.bet {
-                        acts.push("(p)split");
-                    }
+        TablePhase::PlayerTurn { active_seat } if *active_seat == my_seat => {
+            // Button-style action rendering for active player
+            let key_style = Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD);
+            let label_style = Style::default().fg(Color::White);
+            let gap = Span::raw("  ");
+
+            let mut spans: Vec<Span> = vec![
+                Span::styled(" H ", key_style),
+                Span::styled(" Hit", label_style),
+                gap.clone(),
+                Span::styled(" S ", key_style),
+                Span::styled(" Stand", label_style),
+            ];
+
+            if let Some(seat) = &table.seats[my_seat]
+                && let Some(h) = seat.active_hand()
+            {
+                if h.hand.len() == 2 && seat.chips >= h.bet {
+                    spans.push(gap.clone());
+                    spans.push(Span::styled(" D ", key_style));
+                    spans.push(Span::styled(" Double", label_style));
                 }
-                acts.push("(q)uit");
-                acts.join(" | ")
-            } else {
-                let name = table.seats[*active_seat]
-                    .as_ref()
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("???");
-                format!("Waiting for {name}...")
+                if h.hand.can_split() && seat.chips >= h.bet {
+                    spans.push(gap.clone());
+                    spans.push(Span::styled(" P ", key_style));
+                    spans.push(Span::styled(" Split", label_style));
+                }
             }
+
+            let block = Block::default().borders(Borders::TOP);
+            let paragraph = Paragraph::new(Line::from(spans)).block(block);
+            frame.render_widget(paragraph, *area);
+            return;
+        }
+        TablePhase::PlayerTurn { active_seat } => {
+            let name = table.seats[*active_seat]
+                .as_ref()
+                .map(|s| s.name.as_str())
+                .unwrap_or("???");
+            format!("Waiting for {name}...")
         }
         TablePhase::DealerTurn | TablePhase::Dealing => "Dealer is playing...".to_string(),
         TablePhase::Resolution => {
@@ -689,5 +744,47 @@ mod tests {
         };
         let offsets = compute_hit_y_offsets(&hit, 3);
         assert_eq!(offsets, vec![0, 0, 0], "out-of-range index should produce all zeros");
+    }
+
+    // ── centered_rect tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_centered_rect_basic() {
+        let area = Rect::new(0, 0, 80, 40);
+        let result = centered_rect(28, 9, area);
+        assert_eq!(result.width, 28);
+        assert_eq!(result.height, 9);
+        assert_eq!(result.x, (80 - 28) / 2);
+        assert_eq!(result.y, (40 - 9) / 2);
+    }
+
+    #[test]
+    fn test_centered_rect_area_smaller_than_requested() {
+        let area = Rect::new(0, 0, 10, 5);
+        let result = centered_rect(28, 9, area);
+        assert_eq!(result.width, 10, "width should be clamped to area width");
+        assert_eq!(result.height, 5, "height should be clamped to area height");
+        assert_eq!(result.x, 0);
+        assert_eq!(result.y, 0);
+    }
+
+    #[test]
+    fn test_centered_rect_exact_fit() {
+        let area = Rect::new(0, 0, 28, 9);
+        let result = centered_rect(28, 9, area);
+        assert_eq!(result.x, 0);
+        assert_eq!(result.y, 0);
+        assert_eq!(result.width, 28);
+        assert_eq!(result.height, 9);
+    }
+
+    #[test]
+    fn test_centered_rect_with_offset_area() {
+        let area = Rect::new(10, 5, 80, 40);
+        let result = centered_rect(28, 9, area);
+        assert_eq!(result.x, 10 + (80 - 28) / 2);
+        assert_eq!(result.y, 5 + (40 - 9) / 2);
+        assert_eq!(result.width, 28);
+        assert_eq!(result.height, 9);
     }
 }

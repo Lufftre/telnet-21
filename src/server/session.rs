@@ -16,7 +16,7 @@ use crate::server::error::ServerError;
 use crate::server::table_actor::{TableCommand, TableHandle};
 use crate::server::terminal::{SharedBuffer, TerminalWriter};
 use crate::tui::input::{map_to_table_command, parse_key, InputResult};
-use crate::tui::render::render_table;
+use crate::tui::render::{render_betting_modal, render_table};
 
 /// A player's session — bridges a TCP connection to the shared table actor.
 ///
@@ -203,9 +203,24 @@ impl Session {
         let state = self.table_handle.current_state();
         let seat_id = self.seat_id;
         let bet_input = self.bet_input.clone();
+        let min_bet = self.config.min_bet;
+        let max_bet = self.config.max_bet;
 
         self.terminal.draw(|frame| {
             render_table(frame, &state, seat_id, &bet_input);
+
+            // Betting modal overlay when player hasn't placed their bet
+            let show_modal = matches!(state.phase, crate::game::table::TablePhase::Betting)
+                && state.seats[seat_id]
+                    .as_ref()
+                    .is_some_and(|s| !s.has_bet);
+            if show_modal {
+                let chips = state.seats[seat_id]
+                    .as_ref()
+                    .map(|s| s.chips)
+                    .unwrap_or(0);
+                render_betting_modal(frame, frame.area(), chips, &bet_input, min_bet, max_bet);
+            }
         })?;
 
         let bytes = self.render_buffer.take();
