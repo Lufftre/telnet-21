@@ -5,6 +5,7 @@ pub mod hand;
 pub mod player;
 pub mod rules;
 pub mod state;
+pub mod table;
 
 pub use actions::{play_dealer, process_action, resolve_round, PlayerAction};
 pub use card::{Card, Deck, Rank, Suit};
@@ -13,3 +14,7 @@ pub use hand::{Hand, HandValue};
 pub use player::{HandState, PlayerState};
 pub use rules::{calculate_payout, is_valid_action};
 pub use state::{GamePhase, GameState, RoundResult};
+pub use table::{
+    is_valid_table_action, join_table, leave_table, process_table_action, SeatId, SeatState,
+    TableAction, TablePhase, TableState, MAX_SEATS,
+};

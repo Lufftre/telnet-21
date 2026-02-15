@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use crate::common::config::ServerConfig;
 use crate::common::error::AppError;
 use crate::server::session::Session;
+use crate::server::table_actor::spawn_table_actor;
 
 /// The TCP server that accepts connections and spawns sessions.
 pub struct Server {
@@ -27,6 +28,7 @@ impl Server {
         tracing::info!("listening on {}", self.config.bind_addr);
 
         let active_connections = Arc::new(AtomicUsize::new(0));
+        let table_handle = spawn_table_actor(self.config.clone());
 
         loop {
             tokio::select! {
@@ -49,9 +51,10 @@ impl Server {
 
                     let config = self.config.clone();
                     let connections = Arc::clone(&active_connections);
+                    let handle = table_handle.clone();
 
                     tokio::spawn(async move {
-                        match Session::new(stream, config).await {
+                        match Session::new(stream, config, handle).await {
                             Ok(mut session) => {
                                 if let Err(e) = session.run().await {
                                     tracing::error!("session error for {}: {}", addr, e);

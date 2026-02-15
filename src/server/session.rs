@@ -1,35 +1,48 @@
+use std::sync::Arc;
+
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use rand::SeedableRng;
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
 
 use crate::common::config::ServerConfig;
-use crate::game::actions::{process_action, PlayerAction};
-use crate::game::state::GameState;
+use crate::game::table::{SeatId, TableState};
 use crate::protocol::codec::TelnetEvent;
 use crate::server::connection::Connection;
 use crate::server::error::ServerError;
+use crate::server::table_actor::{TableCommand, TableHandle};
 use crate::server::terminal::{SharedBuffer, TerminalWriter};
-use crate::tui::input::{map_to_command, parse_key, GameCommand};
-use crate::tui::render::render_game;
+use crate::tui::input::{map_to_table_command, parse_key, InputResult};
+use crate::tui::render::render_table;
 
-/// A single player's game session.
+/// A player's session — bridges a TCP connection to the shared table actor.
 ///
-/// Owns the connection, terminal, and game state. Runs the main
-/// render → input → process loop until the player disconnects or quits.
+/// The session no longer owns game state. It reads state from a watch channel
+/// and sends commands to the table actor via an mpsc channel.
 pub struct Session {
     connection: Connection,
     terminal: Terminal<CrosstermBackend<TerminalWriter>>,
     render_buffer: SharedBuffer,
-    game_state: GameState,
-    rng: rand::rngs::StdRng,
+    /// This player's seat at the table.
+    seat_id: SeatId,
+    /// Handle to send commands to the table actor.
+    table_handle: TableHandle,
+    /// Receiver for table state updates.
+    state_rx: watch::Receiver<Arc<TableState>>,
+    /// Local bet input buffer (not part of table state).
     bet_input: String,
     config: ServerConfig,
 }
 
 impl Session {
-    /// Create a new session from a TCP stream.
-    pub async fn new(stream: TcpStream, config: ServerConfig) -> Result<Self, ServerError> {
+    /// Create a new session from a TCP stream and table handle.
+    ///
+    /// Negotiates telnet, joins the table, and sets up the terminal.
+    pub async fn new(
+        stream: TcpStream,
+        config: ServerConfig,
+        table_handle: TableHandle,
+    ) -> Result<Self, ServerError> {
         let mut connection = Connection::new(stream);
         connection.negotiate().await?;
 
@@ -40,152 +53,140 @@ impl Session {
         let mut terminal = Terminal::new(backend)?;
         terminal.resize(ratatui::layout::Rect::new(0, 0, width, height))?;
 
-        let mut rng = rand::rngs::StdRng::from_os_rng();
-        let game_state = GameState::new(config.starting_chips, &mut rng);
+        // Request a seat at the table
+        let (respond_tx, respond_rx) = oneshot::channel();
+        table_handle
+            .send(TableCommand::Join {
+                name: "Player".to_string(),
+                respond: respond_tx,
+            })
+            .await
+            .map_err(|_| ServerError::Disconnected)?;
+
+        let join_result = respond_rx
+            .await
+            .map_err(|_| ServerError::Disconnected)?
+            .map_err(|_| ServerError::TableFull)?;
+
+        let state_rx = table_handle.subscribe();
 
         Ok(Self {
             connection,
             terminal,
             render_buffer,
-            game_state,
-            rng,
+            seat_id: join_result.seat,
+            table_handle,
+            state_rx,
             bet_input: String::new(),
             config,
         })
     }
 
-    /// Run the session loop: render → input → process → repeat.
+    /// Run the session loop.
+    ///
+    /// Uses `tokio::select!` to react to both table state changes (re-render)
+    /// and client input (translate to table commands).
     pub async fn run(&mut self) -> Result<(), ServerError> {
         // Initial render
         self.render().await?;
 
         loop {
-            // Read next event from the connection
-            let event = match self.connection.read_event().await {
-                Ok(event) => event,
-                Err(e) => {
-                    tracing::info!("client disconnected: {}", e);
-                    return Ok(());
+            tokio::select! {
+                // Table state changed — re-render
+                result = self.state_rx.changed() => {
+                    match result {
+                        Ok(()) => self.render().await?,
+                        Err(_) => return Ok(()), // Table actor shut down
+                    }
                 }
-            };
-
-            match event {
-                TelnetEvent::Data(data) => {
-                    let keys = parse_key(&data);
-                    for key in &keys {
-                        let cmd = map_to_command(
-                            key,
-                            &self.game_state.phase,
-                            &self.bet_input,
-                        );
-
-                        if let Some(command) = cmd {
-                            match self.handle_command(command) {
-                                Ok(true) => return Ok(()), // Quit
-                                Ok(false) => {}
-                                Err(e) => {
-                                    tracing::warn!("game error: {}", e);
-                                    self.game_state.message =
-                                        Some(format!("Error: {}", e));
-                                }
+                // Input from the client
+                event = self.connection.read_event() => {
+                    match event {
+                        Ok(TelnetEvent::Data(data)) => {
+                            if self.handle_input(&data).await? {
+                                break; // Quit
                             }
+                        }
+                        Ok(TelnetEvent::Resize { width, height }) => {
+                            self.terminal
+                                .resize(ratatui::layout::Rect::new(0, 0, width, height))?;
+                            self.render().await?;
+                        }
+                        Ok(TelnetEvent::Command(_)) => {}
+                        Err(e) => {
+                            tracing::info!("client disconnected: {}", e);
+                            break;
                         }
                     }
                 }
-                TelnetEvent::Resize { width, height } => {
-                    self.terminal
-                        .resize(ratatui::layout::Rect::new(0, 0, width, height))?;
-                }
-                TelnetEvent::Command(_) => {
-                    // Protocol commands handled inside connection
-                }
             }
-
-            self.render().await?;
         }
+
+        // Clean up — leave the table
+        let _ = self
+            .table_handle
+            .send(TableCommand::Leave {
+                seat: self.seat_id,
+            })
+            .await;
+
+        Ok(())
     }
 
-    /// Handle a game command. Returns `Ok(true)` if the session should end.
-    fn handle_command(&mut self, command: GameCommand) -> Result<bool, ServerError> {
-        match command {
-            GameCommand::Quit => Ok(true),
-            GameCommand::BetDigit(c) => {
-                if self.bet_input.len() < 6 {
-                    self.bet_input.push(c);
+    /// Handle raw input data. Returns `true` if the session should end (quit).
+    async fn handle_input(&mut self, data: &[u8]) -> Result<bool, ServerError> {
+        let state = self.table_handle.current_state();
+        let keys = parse_key(data);
+
+        for key in &keys {
+            let cmd = map_to_table_command(key, &state, self.seat_id, &self.bet_input);
+
+            match cmd {
+                Some(InputResult::Quit) => return Ok(true),
+                Some(InputResult::BetDigit(c)) => {
+                    if self.bet_input.len() < 6 {
+                        self.bet_input.push(c);
+                    }
+                    self.render().await?;
                 }
-                Ok(false)
-            }
-            GameCommand::BetBackspace => {
-                self.bet_input.pop();
-                Ok(false)
-            }
-            GameCommand::BetConfirm => {
-                // No valid bet entered yet — ignore
-                Ok(false)
-            }
-            GameCommand::PlaceBet(amount) => {
-                if amount < self.config.min_bet || amount > self.config.max_bet {
-                    self.game_state.message = Some(format!(
-                        "Bet must be between {} and {}.",
-                        self.config.min_bet, self.config.max_bet
-                    ));
+                Some(InputResult::BetBackspace) => {
+                    self.bet_input.pop();
+                    self.render().await?;
+                }
+                Some(InputResult::TableAction(action)) => {
+                    // Validate bet range before sending
+                    if let crate::game::table::TableAction::PlaceBet(amount) = &action
+                        && (*amount < self.config.min_bet || *amount > self.config.max_bet)
+                    {
+                        // Don't send invalid bets — just clear and re-render
+                        self.bet_input.clear();
+                        self.render().await?;
+                        continue;
+                    }
+                    self.table_handle
+                        .send(TableCommand::Action {
+                            seat: self.seat_id,
+                            action,
+                        })
+                        .await
+                        .map_err(|_| ServerError::Disconnected)?;
                     self.bet_input.clear();
-                    return Ok(false);
                 }
-                let action = PlayerAction::PlaceBet(amount);
-                self.game_state =
-                    process_action(self.game_state.clone(), action, &mut self.rng)?;
-                self.bet_input.clear();
-                Ok(false)
-            }
-            GameCommand::Hit => {
-                self.game_state = process_action(
-                    self.game_state.clone(),
-                    PlayerAction::Hit,
-                    &mut self.rng,
-                )?;
-                Ok(false)
-            }
-            GameCommand::Stand => {
-                self.game_state = process_action(
-                    self.game_state.clone(),
-                    PlayerAction::Stand,
-                    &mut self.rng,
-                )?;
-                Ok(false)
-            }
-            GameCommand::DoubleDown => {
-                self.game_state = process_action(
-                    self.game_state.clone(),
-                    PlayerAction::DoubleDown,
-                    &mut self.rng,
-                )?;
-                Ok(false)
-            }
-            GameCommand::Split => {
-                self.game_state = process_action(
-                    self.game_state.clone(),
-                    PlayerAction::Split,
-                    &mut self.rng,
-                )?;
-                Ok(false)
-            }
-            GameCommand::NewRound => {
-                self.game_state = process_action(
-                    self.game_state.clone(),
-                    PlayerAction::NewRound,
-                    &mut self.rng,
-                )?;
-                Ok(false)
+                None => {}
             }
         }
+
+        Ok(false)
     }
 
-    /// Render the current game state and send the output to the client.
+    /// Render the current table state and send the output to the client.
     async fn render(&mut self) -> Result<(), ServerError> {
+        let state = self.table_handle.current_state();
+        let seat_id = self.seat_id;
         let bet_input = self.bet_input.clone();
+
         self.terminal.draw(|frame| {
-            render_game(frame, &self.game_state, &bet_input);
+            render_table(frame, &state, seat_id, &bet_input);
         })?;
 
         let bytes = self.render_buffer.take();

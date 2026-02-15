@@ -7,5 +7,6 @@ pub mod render;
 pub mod widgets;
 
 pub use error::RenderError;
-pub use input::{parse_key, map_to_command, GameCommand, KeyEvent};
-pub use render::render_game;
+pub use input::{map_to_command, map_to_table_command, parse_key, GameCommand, InputResult, KeyEvent};
+pub use layout::TableLayout;
+pub use render::{render_game, render_table};

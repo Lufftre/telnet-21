@@ -1,11 +1,12 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Widget;
+use ratatui::widgets::{Block, Borders, Widget};
 
 use crate::game::card::Card;
 use crate::game::hand::HandValue;
+use crate::game::state::RoundResult;
 use crate::tui::card_render::{draw_hand, hand_pixel_size};
 use crate::tui::framebuffer::PixelBuffer;
 
@@ -112,5 +113,232 @@ impl Widget for ChipDisplay {
             Style::default().fg(Color::Green),
         ));
         buf.set_line(area.x, area.y, &line, area.width);
+    }
+}
+
+/// Format cards as compact text for narrow slots.
+///
+/// Uses `Card::Display` which produces `"A♥"`, `"10♠"`, etc.
+pub fn format_cards_text(cards: &[Card]) -> String {
+    cards
+        .iter()
+        .map(|c| c.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A widget that renders one player's seat at the multiplayer table.
+pub struct PlayerSlotWidget<'a> {
+    /// Player name.
+    name: &'a str,
+    /// Their cards (visible to all players).
+    cards: &'a [Card],
+    /// Hand value.
+    value: HandValue,
+    /// Total bet across all hands.
+    bet: u32,
+    /// Per-hand results (if in resolution phase).
+    results: &'a [RoundResult],
+    /// True if this is the viewer's own seat.
+    is_self: bool,
+    /// True if this player is currently acting.
+    is_active: bool,
+    /// True if this player has placed their bet.
+    has_bet: bool,
+    /// Phase-specific status text.
+    status: &'a str,
+    /// Number of hands (for split indicator).
+    hand_count: usize,
+    /// Active hand index (for split indicator).
+    active_hand_idx: usize,
+}
+
+impl<'a> PlayerSlotWidget<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &'a str,
+        cards: &'a [Card],
+        value: HandValue,
+        bet: u32,
+        results: &'a [RoundResult],
+        is_self: bool,
+        is_active: bool,
+        has_bet: bool,
+        status: &'a str,
+        hand_count: usize,
+        active_hand_idx: usize,
+    ) -> Self {
+        Self {
+            name,
+            cards,
+            value,
+            bet,
+            results,
+            is_self,
+            is_active,
+            has_bet,
+            status,
+            hand_count,
+            active_hand_idx,
+        }
+    }
+}
+
+impl Widget for PlayerSlotWidget<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        if area.height < 3 || area.width < 5 {
+            return;
+        }
+
+        // Border color: Yellow=active, Cyan=self, DarkGray=others
+        let border_color = if self.is_active {
+            Color::Yellow
+        } else if self.is_self {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+
+        // Title: name with "(You)" suffix if self
+        let title = if self.is_self {
+            format!(" {} (You) ", self.name)
+        } else {
+            format!(" {} ", self.name)
+        };
+
+        let title_style = if self.is_self {
+            Style::default()
+                .fg(border_color)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(border_color)
+        };
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border_color))
+            .title(Span::styled(title, title_style));
+
+        let inner = block.inner(area);
+        block.render(area, buf);
+
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        let mut y = inner.y;
+        let max_y = inner.y + inner.height;
+
+        // Cards rendering: pixel-art if inner width >= 23, text otherwise
+        if !self.cards.is_empty() && y < max_y {
+            if inner.width >= 23 {
+                // Pixel-art rendering via HandWidget's card logic
+                let (pw, ph) = hand_pixel_size(self.cards.len());
+                if pw > 0 && ph > 0 {
+                    let mut pixel_buf = PixelBuffer::new(pw, ph);
+                    draw_hand(&mut pixel_buf, self.cards, &[]);
+                    let card_rows = ph.div_ceil(2) as u16;
+                    let avail = (max_y - y).min(card_rows);
+                    let card_area = Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width.min(pw as u16),
+                        height: avail,
+                    };
+                    pixel_buf.render_to_buffer(buf, card_area);
+                    y += avail;
+                }
+            } else {
+                // Compact text rendering
+                let card_text = format_cards_text(self.cards);
+                let value_str = match self.value {
+                    HandValue::Value(v) => format!(" ({})", v),
+                    HandValue::Bust => " (BUST)".to_string(),
+                };
+                let text = format!("{card_text}{value_str}");
+                let style = if self.is_active {
+                    Style::default().fg(Color::Yellow)
+                } else if self.is_self {
+                    Style::default().fg(Color::White)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                let line = Line::from(Span::styled(text, style));
+                buf.set_line(inner.x, y, &line, inner.width);
+                y += 1;
+            }
+        }
+
+        // Split hand indicator
+        if self.hand_count > 1 && y < max_y {
+            let split_text = format!(
+                "Hand {}/{}",
+                self.active_hand_idx + 1,
+                self.hand_count
+            );
+            let line = Line::from(Span::styled(
+                split_text,
+                Style::default().fg(Color::DarkGray),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Value line (only for pixel-art mode since text mode includes it inline)
+        if !self.cards.is_empty() && inner.width >= 23 && y < max_y {
+            let value_str = match self.value {
+                HandValue::Value(v) => format!("({})", v),
+                HandValue::Bust => "(BUST)".to_string(),
+            };
+            let style = if self.is_active {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let line = Line::from(Span::styled(value_str, style));
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Bet line
+        if self.has_bet && self.bet > 0 && y < max_y {
+            let bet_text = format!("Bet: ${}", self.bet);
+            let line = Line::from(Span::styled(
+                bet_text,
+                Style::default().fg(Color::Green),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Results
+        if !self.results.is_empty() && y < max_y {
+            let spans: Vec<Span> = self
+                .results
+                .iter()
+                .map(|r| {
+                    let (text, color) = match r {
+                        RoundResult::Win => ("Win", Color::Green),
+                        RoundResult::Blackjack => ("BJ!", Color::Yellow),
+                        RoundResult::Lose => ("Lose", Color::Red),
+                        RoundResult::Push => ("Push", Color::DarkGray),
+                        RoundResult::Bust => ("Bust", Color::Red),
+                    };
+                    Span::styled(text, Style::default().fg(color))
+                })
+                .collect();
+            let line = Line::from(spans);
+            buf.set_line(inner.x, y, &line, inner.width);
+            y += 1;
+        }
+
+        // Status text
+        if !self.status.is_empty() && y < max_y {
+            let line = Line::from(Span::styled(
+                self.status,
+                Style::default().fg(Color::DarkGray),
+            ));
+            buf.set_line(inner.x, y, &line, inner.width);
+        }
     }
 }

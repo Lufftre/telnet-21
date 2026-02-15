@@ -15,4 +15,6 @@ pub enum ServerError {
     Io(#[from] std::io::Error),
     #[error("client disconnected")]
     Disconnected,
+    #[error("table is full")]
+    TableFull,
 }

@@ -13,6 +13,8 @@ pub struct ServerConfig {
     pub min_bet: u32,
     /// Maximum allowed bet.
     pub max_bet: u32,
+    /// Maximum number of seats per table.
+    pub max_seats: usize,
 }
 
 impl Default for ServerConfig {
@@ -23,6 +25,7 @@ impl Default for ServerConfig {
             starting_chips: 1000,
             min_bet: 5,
             max_bet: 500,
+            max_seats: 5,
         }
     }
 }

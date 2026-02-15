@@ -1,4 +1,5 @@
 use crate::game::state::GamePhase;
+use crate::game::table::{SeatId, TableAction, TablePhase, TableState};
 
 /// Parsed key events from raw telnet data bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,79 @@ pub fn map_to_command(key: &KeyEvent, phase: &GamePhase, bet_input: &str) -> Opt
         },
         // No player input during dealing or dealer turn
         GamePhase::Dealing | GamePhase::DealerTurn => None,
+    }
+}
+
+// ── Multiplayer input mapping ────────────────────────────────────────────────
+
+/// Result of mapping a key event in multiplayer context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputResult {
+    /// Player wants to quit.
+    Quit,
+    /// A digit for bet input.
+    BetDigit(char),
+    /// Delete last bet digit.
+    BetBackspace,
+    /// A game action at the table.
+    TableAction(TableAction),
+}
+
+/// Map a key event to a table command based on the multiplayer table state.
+///
+/// Only processes game keys if it is this player's turn.
+/// Only processes bet input if this player hasn't bet yet.
+pub fn map_to_table_command(
+    key: &KeyEvent,
+    table: &TableState,
+    my_seat: SeatId,
+    bet_input: &str,
+) -> Option<InputResult> {
+    if let KeyEvent::Char('q') = key {
+        return Some(InputResult::Quit);
+    }
+
+    match &table.phase {
+        TablePhase::Betting => {
+            let my_state = table.seats[my_seat].as_ref()?;
+            if my_state.has_bet {
+                return None;
+            }
+            match key {
+                KeyEvent::Char(c) if c.is_ascii_digit() => Some(InputResult::BetDigit(*c)),
+                KeyEvent::Backspace => Some(InputResult::BetBackspace),
+                KeyEvent::Enter => {
+                    if let Ok(amount) = bet_input.parse::<u32>()
+                        && amount > 0
+                    {
+                        return Some(InputResult::TableAction(TableAction::PlaceBet(
+                            amount,
+                        )));
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        TablePhase::PlayerTurn { active_seat } => {
+            if *active_seat != my_seat {
+                return None;
+            }
+            match key {
+                KeyEvent::Char('h') => Some(InputResult::TableAction(TableAction::Hit)),
+                KeyEvent::Char('s') => Some(InputResult::TableAction(TableAction::Stand)),
+                KeyEvent::Char('d') => Some(InputResult::TableAction(TableAction::DoubleDown)),
+                KeyEvent::Char('p') => Some(InputResult::TableAction(TableAction::Split)),
+                _ => None,
+            }
+        }
+        TablePhase::Resolution => match key {
+            KeyEvent::Enter | KeyEvent::Char(' ') => {
+                Some(InputResult::TableAction(TableAction::ReadyForNextRound))
+            }
+            _ => None,
+        },
+        TablePhase::WaitingForPlayers | TablePhase::Dealing | TablePhase::DealerTurn => None,
     }
 }
 
