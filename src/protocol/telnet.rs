@@ -18,6 +18,8 @@ pub enum TelnetOption {
     Naws,
     /// Option 34: Linemode.
     Linemode,
+    /// Option 39: New Environment Option.
+    NewEnviron,
     /// Unknown option.
     Unknown(u8),
 }
@@ -30,6 +32,7 @@ impl TelnetOption {
             3 => TelnetOption::SuppressGoAhead,
             31 => TelnetOption::Naws,
             34 => TelnetOption::Linemode,
+            39 => TelnetOption::NewEnviron,
             other => TelnetOption::Unknown(other),
         }
     }
@@ -41,6 +44,7 @@ impl TelnetOption {
             TelnetOption::SuppressGoAhead => 3,
             TelnetOption::Naws => 31,
             TelnetOption::Linemode => 34,
+            TelnetOption::NewEnviron => 39,
             TelnetOption::Unknown(b) => b,
         }
     }

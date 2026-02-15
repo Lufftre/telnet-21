@@ -39,37 +39,85 @@ impl Connection {
         let init_bytes = Negotiator::initial_negotiation();
         self.writer.write_all(&init_bytes).await?;
 
-        // Read negotiation responses with a timeout
+        // Read negotiation responses in a loop with a timeout.
+        // Multiple reads may be needed for multi-step negotiations like NEW-ENVIRON.
         let mut buf = [0u8; READ_BUF_SIZE];
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.reader.read(&mut buf),
-        )
-        .await
-        {
-            Ok(Ok(0)) => return Err(ProtocolError::NegotiationFailed("client disconnected".into())),
-            Ok(Ok(n)) => {
-                let events = self.codec.decode(&buf[..n]);
-                for event in events {
-                    match event {
-                        TelnetEvent::Command(cmd) => {
-                            if let Some(response) = self.negotiator.handle_command(&cmd) {
-                                self.writer.write_all(&response).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+
+            match tokio::time::timeout(remaining, self.reader.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    return Err(ProtocolError::NegotiationFailed(
+                        "client disconnected".into(),
+                    ))
+                }
+                Ok(Ok(n)) => {
+                    let events = self.codec.decode(&buf[..n]);
+                    for event in events {
+                        match event {
+                            TelnetEvent::Command(cmd) => {
+                                if let Some(response) = self.negotiator.handle_command(&cmd) {
+                                    self.writer.write_all(&response).await?;
+                                }
+                            }
+                            TelnetEvent::Resize { width, height } => {
+                                self.negotiator.set_terminal_size(width, height);
+                            }
+                            TelnetEvent::Data(_) => {
+                                // Ignore data during negotiation
                             }
                         }
-                        TelnetEvent::Resize { width, height } => {
-                            self.negotiator.set_terminal_size(width, height);
+                    }
+
+                    // If we have the basics, give a short grace period for
+                    // optional negotiations (NEW-ENVIRON) then move on.
+                    if self.negotiator.is_ready() {
+                        let grace = std::time::Duration::from_millis(200);
+                        let grace_deadline = tokio::time::Instant::now() + grace;
+                        let effective = deadline.min(grace_deadline);
+                        while tokio::time::Instant::now() < effective {
+                            let left =
+                                effective.saturating_duration_since(tokio::time::Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            match tokio::time::timeout(left, self.reader.read(&mut buf)).await {
+                                Ok(Ok(0)) => break,
+                                Ok(Ok(n)) => {
+                                    let events = self.codec.decode(&buf[..n]);
+                                    for event in events {
+                                        match event {
+                                            TelnetEvent::Command(cmd) => {
+                                                if let Some(response) =
+                                                    self.negotiator.handle_command(&cmd)
+                                                {
+                                                    self.writer.write_all(&response).await?;
+                                                }
+                                            }
+                                            TelnetEvent::Resize { width, height } => {
+                                                self.negotiator
+                                                    .set_terminal_size(width, height);
+                                            }
+                                            TelnetEvent::Data(_) => {}
+                                        }
+                                    }
+                                }
+                                _ => break,
+                            }
                         }
-                        TelnetEvent::Data(_) => {
-                            // Ignore data during negotiation
-                        }
+                        break;
                     }
                 }
-            }
-            Ok(Err(e)) => return Err(ProtocolError::Io(e)),
-            Err(_) => {
-                // Timeout — proceed without all options agreed
-                tracing::warn!("telnet negotiation timed out, proceeding with defaults");
+                Ok(Err(e)) => return Err(ProtocolError::Io(e)),
+                Err(_) => {
+                    tracing::warn!("telnet negotiation timed out, proceeding with defaults");
+                    break;
+                }
             }
         }
 
@@ -120,5 +168,10 @@ impl Connection {
     /// Get the negotiated terminal size.
     pub fn terminal_size(&self) -> (u16, u16) {
         self.negotiator.terminal_size()
+    }
+
+    /// Get the USER environment variable from the client, if available.
+    pub fn user_name(&self) -> Option<&str> {
+        self.negotiator.user_name()
     }
 }

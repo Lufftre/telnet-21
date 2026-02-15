@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use ratatui::backend::CrosstermBackend;
@@ -40,6 +41,7 @@ impl Session {
     /// Negotiates telnet, joins the table, and sets up the terminal.
     pub async fn new(
         stream: TcpStream,
+        addr: SocketAddr,
         config: ServerConfig,
         table_handle: TableHandle,
     ) -> Result<Self, ServerError> {
@@ -53,11 +55,17 @@ impl Session {
         let mut terminal = Terminal::new(backend)?;
         terminal.resize(ratatui::layout::Rect::new(0, 0, width, height))?;
 
+        // Resolve player name: USER env var → reverse DNS → "Anon"
+        let name = match connection.user_name() {
+            Some(user) => user.to_string(),
+            None => resolve_player_name(addr).await,
+        };
+
         // Request a seat at the table
         let (respond_tx, respond_rx) = oneshot::channel();
         table_handle
             .send(TableCommand::Join {
-                name: "Player".to_string(),
+                name,
                 respond: respond_tx,
             })
             .await
@@ -199,4 +207,105 @@ impl Session {
 
         Ok(())
     }
+}
+
+/// Resolve a player name from a socket address via reverse DNS.
+/// Falls back to "Anon" if the lookup fails or times out.
+async fn resolve_player_name(addr: SocketAddr) -> String {
+    use tokio::time::{timeout, Duration};
+
+    let ip = addr.ip();
+    let result = timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        // Reverse DNS: look up the hostname for this IP
+        let sock = (ip, 0u16);
+        match sock.to_socket_addrs() {
+            Ok(_) => {
+                // to_socket_addrs doesn't do reverse DNS; use dns_lookup or libc
+                // Fall back to the dns-lookup crate style: getnameinfo
+                dns_reverse_lookup(ip)
+            }
+            Err(_) => None,
+        }
+    }))
+    .await;
+
+    match result {
+        Ok(Ok(Some(name))) => name,
+        _ => "Anon".to_string(),
+    }
+}
+
+/// Perform a reverse DNS lookup using libc getnameinfo.
+fn dns_reverse_lookup(ip: std::net::IpAddr) -> Option<String> {
+    use std::ffi::CStr;
+
+    let (addr, addr_len): (*const libc::sockaddr, libc::socklen_t) = match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let sa = libc::sockaddr_in {
+                sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
+                sin_family: libc::AF_INET as u8,
+                sin_port: 0,
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(octets),
+                },
+                sin_zero: [0; 8],
+            };
+            let ptr = Box::into_raw(Box::new(sa));
+            (ptr.cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            sa.sin6_family = libc::AF_INET6 as u8;
+            sa.sin6_addr = libc::in6_addr { s6_addr: octets };
+            let ptr = Box::into_raw(Box::new(sa));
+            (ptr.cast(), std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+        }
+    };
+
+    let mut host_buf = [0u8; 256];
+    let ret = unsafe {
+        libc::getnameinfo(
+            addr,
+            addr_len,
+            host_buf.as_mut_ptr().cast(),
+            host_buf.len() as libc::socklen_t,
+            std::ptr::null_mut(),
+            0,
+            0, // NI_NAMEREQD not set — returns IP string on failure
+        )
+    };
+
+    // Free the allocated sockaddr
+    unsafe {
+        match ip {
+            std::net::IpAddr::V4(_) => {
+                let _ = Box::from_raw(addr as *mut libc::sockaddr_in);
+            }
+            std::net::IpAddr::V6(_) => {
+                let _ = Box::from_raw(addr as *mut libc::sockaddr_in6);
+            }
+        }
+    }
+
+    if ret != 0 {
+        return None;
+    }
+
+    let hostname = unsafe { CStr::from_ptr(host_buf.as_ptr().cast()) }
+        .to_str()
+        .ok()?
+        .to_string();
+
+    // If getnameinfo just returned the IP string, treat as no hostname
+    if hostname == ip.to_string() {
+        return None;
+    }
+
+    // Strip domain suffix for cleaner display (e.g. "luddes-macbook.local" → "luddes-macbook")
+    let short = hostname.split('.').next().unwrap_or(&hostname);
+    Some(short.to_string())
 }

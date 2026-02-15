@@ -5,13 +5,21 @@ use crate::protocol::telnet::{TelnetCommand, TelnetOption};
 const DEFAULT_WIDTH: u16 = 80;
 const DEFAULT_HEIGHT: u16 = 24;
 
+/// NEW-ENVIRON subnegotiation constants (RFC 1572).
+const NE_IS: u8 = 0;
+const NE_SEND: u8 = 1;
+const NE_VAR: u8 = 0;
+const NE_VALUE: u8 = 1;
+
 /// Telnet option negotiation state machine.
 #[derive(Debug)]
 pub struct Negotiator {
     echo_agreed: bool,
     sga_agreed: bool,
     naws_agreed: bool,
+    environ_agreed: bool,
     terminal_size: Option<(u16, u16)>,
+    user_name: Option<String>,
 }
 
 impl Negotiator {
@@ -20,7 +28,9 @@ impl Negotiator {
             echo_agreed: false,
             sga_agreed: false,
             naws_agreed: false,
+            environ_agreed: false,
             terminal_size: None,
+            user_name: None,
         }
     }
 
@@ -40,6 +50,10 @@ impl Negotiator {
         // Request client to send window size
         bytes.extend_from_slice(&TelnetCodec::encode_command(
             &TelnetCommand::Do(TelnetOption::Naws),
+        ));
+        // Request client to send environment variables
+        bytes.extend_from_slice(&TelnetCodec::encode_command(
+            &TelnetCommand::Do(TelnetOption::NewEnviron),
         ));
         bytes
     }
@@ -61,6 +75,19 @@ impl Negotiator {
             }
             TelnetCommand::Wont(TelnetOption::Naws) => {
                 self.naws_agreed = false;
+                None
+            }
+            TelnetCommand::Will(TelnetOption::NewEnviron) => {
+                self.environ_agreed = true;
+                // Send subnegotiation: SB NEW-ENVIRON SEND VAR "USER" SE
+                Some(Self::encode_environ_send_user())
+            }
+            TelnetCommand::Wont(TelnetOption::NewEnviron) => {
+                self.environ_agreed = false;
+                None
+            }
+            TelnetCommand::Subnegotiation(TelnetOption::NewEnviron, data) => {
+                self.parse_environ_response(data);
                 None
             }
             TelnetCommand::Dont(TelnetOption::Echo) => {
@@ -100,6 +127,75 @@ impl Negotiator {
     pub fn is_ready(&self) -> bool {
         self.echo_agreed && self.sga_agreed
     }
+
+    /// Get the USER environment variable from the client, if available.
+    pub fn user_name(&self) -> Option<&str> {
+        self.user_name.as_deref()
+    }
+
+    /// Encode the NEW-ENVIRON SEND request for the USER variable.
+    /// Format: IAC SB NEW-ENVIRON SEND VAR "USER" IAC SE
+    fn encode_environ_send_user() -> Vec<u8> {
+        use crate::protocol::telnet;
+        let mut bytes = vec![
+            telnet::IAC,
+            telnet::SB,
+            TelnetOption::NewEnviron.to_byte(),
+            NE_SEND,
+            NE_VAR,
+        ];
+        bytes.extend_from_slice(b"USER");
+        bytes.push(telnet::IAC);
+        bytes.push(telnet::SE);
+        bytes
+    }
+
+    /// Parse a NEW-ENVIRON IS response.
+    /// Format: IS VAR "USER" VALUE "<name>"
+    fn parse_environ_response(&mut self, data: &[u8]) {
+        if data.is_empty() || data[0] != NE_IS {
+            return;
+        }
+
+        // Find VAR "USER" VALUE sequence
+        let mut i = 1;
+        while i < data.len() {
+            if data[i] != NE_VAR {
+                i += 1;
+                continue;
+            }
+            i += 1; // skip VAR byte
+
+            // Read variable name
+            let name_start = i;
+            while i < data.len() && data[i] != NE_VALUE && data[i] != NE_VAR {
+                i += 1;
+            }
+            let var_name = &data[name_start..i];
+
+            if i >= data.len() || data[i] != NE_VALUE {
+                continue;
+            }
+            i += 1; // skip VALUE byte
+
+            // Read value
+            let value_start = i;
+            while i < data.len() && data[i] != NE_VAR {
+                i += 1;
+            }
+            let value = &data[value_start..i];
+
+            if var_name == b"USER" {
+                if let Ok(name) = std::str::from_utf8(value) {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        self.user_name = Some(name.to_string());
+                    }
+                }
+                return;
+            }
+        }
+    }
 }
 
 impl Default for Negotiator {
@@ -116,11 +212,12 @@ mod tests {
     #[test]
     fn test_initial_negotiation_bytes() {
         let bytes = Negotiator::initial_negotiation();
-        // Should contain: WILL ECHO, WILL SGA, DO NAWS
+        // Should contain: WILL ECHO, WILL SGA, DO NAWS, DO NEW-ENVIRON
         assert!(bytes.windows(3).any(|w| w == [telnet::IAC, telnet::WILL, 1])); // ECHO
         assert!(bytes.windows(3).any(|w| w == [telnet::IAC, telnet::WILL, 3])); // SGA
         assert!(bytes.windows(3).any(|w| w == [telnet::IAC, telnet::DO, 31])); // NAWS
-        assert_eq!(bytes.len(), 9); // 3 commands × 3 bytes
+        assert!(bytes.windows(3).any(|w| w == [telnet::IAC, telnet::DO, 39])); // NEW-ENVIRON
+        assert_eq!(bytes.len(), 12); // 4 commands × 3 bytes
     }
 
     #[test]

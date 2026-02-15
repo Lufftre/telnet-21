@@ -54,7 +54,7 @@ impl Server {
                     let handle = table_handle.clone();
 
                     tokio::spawn(async move {
-                        match Session::new(stream, config, handle).await {
+                        match Session::new(stream, addr, config, handle).await {
                             Ok(mut session) => {
                                 if let Err(e) = session.run().await {
                                     tracing::error!("session error for {}: {}", addr, e);
