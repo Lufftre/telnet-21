@@ -91,16 +91,25 @@ async fn test_table_actor_action_updates_state() {
     state_rx.changed().await.unwrap();
     let state = state_rx.borrow_and_update().clone();
 
-    // After single player bets, cards are dealt. Phase is PlayerTurn normally,
-    // but Resolution if a natural blackjack was dealt (random deck).
+    // After single player bets, cards are dealt. Phase is now Dealing (animation).
     assert!(
-        matches!(state.phase, TablePhase::PlayerTurn { .. } | TablePhase::Resolution),
-        "expected PlayerTurn or Resolution after bet, got {:?}",
+        matches!(state.phase, TablePhase::Dealing),
+        "expected Dealing after bet, got {:?}",
         state.phase
     );
     let alice = state.seats[0].as_ref().unwrap();
     assert!(alice.chips < 1000, "chips should be less than starting after bet");
     assert_eq!(alice.hands[0].hand.len(), 2);
+
+    // Wait for deal animation timer to complete (~500ms) — phase transitions to
+    // PlayerTurn or Resolution (if natural blackjack).
+    state_rx.changed().await.unwrap();
+    let state = state_rx.borrow_and_update().clone();
+    assert!(
+        matches!(state.phase, TablePhase::PlayerTurn { .. } | TablePhase::Resolution),
+        "expected PlayerTurn or Resolution after deal animation, got {:?}",
+        state.phase
+    );
 }
 
 #[tokio::test]

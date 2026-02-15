@@ -1,12 +1,15 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::SeedableRng;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::common::config::ServerConfig;
 use crate::game::table::{
-    join_table, leave_table, process_table_action, SeatId, TableAction, TableState,
+    complete_deal, join_table, leave_table, process_table_action, SeatId, TableAction,
+    TablePhase, TableState,
 };
+use crate::tui::card_render::DEAL_ANIM_DURATION;
 
 /// Commands sent from sessions to the table actor.
 pub enum TableCommand {
@@ -87,29 +90,51 @@ async fn table_actor_loop(
 ) {
     let mut rng = rand::rngs::StdRng::from_os_rng();
 
-    while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
-            TableCommand::Join { name, respond } => {
-                match join_table(&mut table, name, config.starting_chips) {
-                    Ok(seat) => {
-                        let _ = respond.send(Ok(JoinResult { seat }));
+    let deal_timer = tokio::time::sleep(Duration::MAX);
+    tokio::pin!(deal_timer);
+    let mut deal_timer_active = false;
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                match cmd {
+                    TableCommand::Join { name, respond } => {
+                        match join_table(&mut table, name, config.starting_chips) {
+                            Ok(seat) => {
+                                let _ = respond.send(Ok(JoinResult { seat }));
+                            }
+                            Err(_) => {
+                                let _ = respond.send(Err(JoinError::TableFull));
+                            }
+                        }
                     }
-                    Err(_) => {
-                        let _ = respond.send(Err(JoinError::TableFull));
+                    TableCommand::Leave { seat } => {
+                        leave_table(&mut table, seat, &mut rng);
+                    }
+                    TableCommand::Action { seat, action } => {
+                        if let Err(e) = process_table_action(&mut table, seat, action, &mut rng) {
+                            tracing::warn!("action error for seat {}: {}", seat, e);
+                        }
                     }
                 }
-            }
-            TableCommand::Leave { seat } => {
-                leave_table(&mut table, seat, &mut rng);
-            }
-            TableCommand::Action { seat, action } => {
-                if let Err(e) = process_table_action(&mut table, seat, action, &mut rng) {
-                    tracing::warn!("action error for seat {}: {}", seat, e);
+                // Broadcast updated state to all sessions
+                let _ = state_tx.send(Arc::new(table.clone()));
+
+                // Start deal animation timer if we just entered Dealing phase
+                if table.phase == TablePhase::Dealing && !deal_timer_active {
+                    deal_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + DEAL_ANIM_DURATION);
+                    deal_timer_active = true;
                 }
+            }
+            _ = &mut deal_timer, if deal_timer_active => {
+                deal_timer_active = false;
+                complete_deal(&mut table);
+                let _ = state_tx.send(Arc::new(table.clone()));
             }
         }
-        // Broadcast updated state to all sessions
-        let _ = state_tx.send(Arc::new(table.clone()));
     }
 
     tracing::info!("table actor shutting down");

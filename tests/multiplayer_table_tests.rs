@@ -2,7 +2,8 @@ use claude_crew::game::card::{Card, Deck, Rank, Suit};
 use claude_crew::game::hand::Hand;
 use claude_crew::game::state::RoundResult;
 use claude_crew::game::table::{
-    join_table, leave_table, process_table_action, TableAction, TablePhase, TableState,
+    complete_deal, join_table, leave_table, process_table_action, TableAction, TablePhase,
+    TableState,
 };
 use rand::SeedableRng;
 
@@ -28,6 +29,7 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         dealer_hand: Hand::new(),
         deck: Deck::from_cards(cards),
         message: None,
+        deal_started: None,
     }
 }
 
@@ -58,6 +60,7 @@ fn test_two_player_full_round() {
     // Both bet
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // P0 turn
     assert!(matches!(
@@ -116,6 +119,7 @@ fn test_three_player_turn_order() {
     process_table_action(&mut table, 0, TableAction::PlaceBet(10), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(10), &mut rng).unwrap();
     process_table_action(&mut table, 2, TableAction::PlaceBet(10), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Seat 0's turn
     assert!(matches!(
@@ -168,6 +172,7 @@ fn test_player_bust_advances_to_next() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(
         table.phase,
@@ -209,6 +214,7 @@ fn test_player_21_auto_advances() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(
         table.phase,
@@ -250,6 +256,7 @@ fn test_all_players_bust_skips_dealer() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // P0 busts
     process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
@@ -296,6 +303,7 @@ fn test_mixed_results_correct_payouts() {
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(200), &mut rng).unwrap();
     process_table_action(&mut table, 2, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
@@ -354,6 +362,7 @@ fn test_multi_round_chip_tracking() {
     // --- Round 1 ---
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
@@ -371,6 +380,7 @@ fn test_multi_round_chip_tracking() {
     // --- Round 2 ---
     process_table_action(&mut table, 0, TableAction::PlaceBet(200), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::Stand, &mut rng).unwrap();
@@ -409,6 +419,7 @@ fn test_split_within_multiplayer_turn() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(
         table.phase,
@@ -471,6 +482,7 @@ fn test_double_down_in_multiplayer() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Alice doubles
     process_table_action(&mut table, 0, TableAction::DoubleDown, &mut rng).unwrap();
@@ -509,6 +521,7 @@ fn test_multiple_blackjacks_same_round() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Both blackjacks → auto-resolve
     assert_eq!(table.phase, TablePhase::Resolution);
@@ -547,6 +560,7 @@ fn test_dealer_blackjack_all_resolve() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Dealer BJ → skip player turns, straight to resolution
     assert_eq!(table.phase, TablePhase::Resolution);
@@ -572,6 +586,7 @@ fn test_join_during_player_turn_not_in_round() {
 
     join_table(&mut table, "Alice".into(), 1000).unwrap();
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(table.phase, TablePhase::PlayerTurn { .. }));
 
@@ -600,6 +615,7 @@ fn test_queued_player_joins_next_round() {
 
     join_table(&mut table, "Alice".into(), 1000).unwrap();
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Bob joins mid-round
     let bob_seat = join_table(&mut table, "Bob".into(), 1000).unwrap();
@@ -640,6 +656,7 @@ fn test_disconnect_during_own_turn_advances() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(
         table.phase,
@@ -674,6 +691,7 @@ fn test_disconnect_during_others_turn_no_effect() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(
         table.phase,
@@ -709,6 +727,7 @@ fn test_disconnect_last_in_round_resets() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Both leave
     leave_table(&mut table, 0, &mut rng);
@@ -736,7 +755,9 @@ fn test_disconnect_during_betting_triggers_deal() {
     // Bob leaves — Alice was the only one who bet, all bets now placed
     leave_table(&mut table, 1, &mut rng);
 
-    // Should have dealt
+    // Should have dealt (stays Dealing until complete)
+    assert_eq!(table.phase, TablePhase::Dealing);
+    complete_deal(&mut table);
     assert!(matches!(
         table.phase,
         TablePhase::PlayerTurn { .. } | TablePhase::Resolution
@@ -768,6 +789,7 @@ fn test_five_players_full_round() {
     for i in 0..5 {
         process_table_action(&mut table, i, TableAction::PlaceBet(10), &mut rng).unwrap();
     }
+    complete_deal(&mut table);
 
     // All stand in order
     for i in 0..5 {
@@ -805,6 +827,7 @@ fn test_single_player_backwards_compat() {
     assert_eq!(table.phase, TablePhase::Betting);
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // Single player bet → deal immediately
     assert!(matches!(

@@ -1,10 +1,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch};
+use tokio::time::MissedTickBehavior;
 
 use crate::common::config::ServerConfig;
 use crate::game::table::{SeatId, TableState};
@@ -98,7 +100,12 @@ impl Session {
         // Initial render
         self.render().await?;
 
+        let mut anim_interval = tokio::time::interval(Duration::from_millis(33));
+        anim_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
         loop {
+            let animating = self.table_handle.current_state().deal_started.is_some();
+
             tokio::select! {
                 // Table state changed — re-render
                 result = self.state_rx.changed() => {
@@ -126,6 +133,10 @@ impl Session {
                             break;
                         }
                     }
+                }
+                // Animation tick — re-render at ~30fps during deal animation
+                _ = anim_interval.tick(), if animating => {
+                    self.render().await?;
                 }
             }
         }

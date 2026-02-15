@@ -1,7 +1,7 @@
 use claude_crew::game::card::{Card, Deck, Rank, Suit};
 use claude_crew::game::hand::Hand;
 use claude_crew::game::table::{
-    join_table, process_table_action, TableAction, TablePhase, TableState,
+    complete_deal, join_table, process_table_action, TableAction, TablePhase, TableState,
 };
 use claude_crew::tui::input::{map_to_table_command, InputResult, KeyEvent};
 use rand::SeedableRng;
@@ -27,6 +27,7 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         dealer_hand: Hand::new(),
         deck: Deck::from_cards(cards),
         message: None,
+        deal_started: None,
     }
 }
 
@@ -59,6 +60,7 @@ fn test_table_cmd_quit_always_works() {
     let mut rng = test_rng();
     join_table(&mut table, "Alice".into(), 1000).unwrap();
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
     assert_eq!(table.phase, TablePhase::Resolution);
     assert_eq!(
@@ -140,6 +142,7 @@ fn test_table_cmd_hit_only_on_own_turn() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // It's seat 0's turn
     assert!(matches!(
@@ -169,6 +172,7 @@ fn test_table_cmd_no_action_on_others_turn() {
 
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     // It's seat 0's turn. Bob (seat 1) presses 'h' — should be ignored
     let result = map_to_table_command(&KeyEvent::Char('h'), &table, 1, "");
@@ -187,6 +191,7 @@ fn test_table_cmd_ready_during_resolution() {
 
     join_table(&mut table, "Alice".into(), 1000).unwrap();
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
     process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
 
     assert_eq!(table.phase, TablePhase::Resolution);

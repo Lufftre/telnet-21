@@ -17,6 +17,7 @@ pub struct HandWidget<'a> {
     value: HandValue,
     face_down_indices: Vec<usize>,
     highlight: bool,
+    y_offsets: Option<Vec<i32>>,
 }
 
 impl<'a> HandWidget<'a> {
@@ -27,6 +28,7 @@ impl<'a> HandWidget<'a> {
             value,
             face_down_indices: Vec::new(),
             highlight: false,
+            y_offsets: None,
         }
     }
 
@@ -37,6 +39,11 @@ impl<'a> HandWidget<'a> {
 
     pub fn highlight(mut self, highlight: bool) -> Self {
         self.highlight = highlight;
+        self
+    }
+
+    pub fn y_offsets(mut self, offsets: Vec<i32>) -> Self {
+        self.y_offsets = Some(offsets);
         self
     }
 }
@@ -76,7 +83,12 @@ impl Widget for HandWidget<'_> {
         }
 
         let mut pixel_buf = PixelBuffer::new(pw, ph);
-        draw_hand(&mut pixel_buf, self.cards, &self.face_down_indices);
+        draw_hand(
+            &mut pixel_buf,
+            self.cards,
+            &self.face_down_indices,
+            self.y_offsets.as_deref(),
+        );
 
         let card_area = Rect {
             x: area.x + 1,
@@ -151,6 +163,8 @@ pub struct PlayerSlotWidget<'a> {
     hand_count: usize,
     /// Active hand index (for split indicator).
     active_hand_idx: usize,
+    /// Per-card Y offsets for deal animation.
+    y_offsets: Option<Vec<i32>>,
 }
 
 impl<'a> PlayerSlotWidget<'a> {
@@ -180,7 +194,13 @@ impl<'a> PlayerSlotWidget<'a> {
             status,
             hand_count,
             active_hand_idx,
+            y_offsets: None,
         }
+    }
+
+    pub fn y_offsets(mut self, offsets: Vec<i32>) -> Self {
+        self.y_offsets = Some(offsets);
+        self
     }
 }
 
@@ -236,7 +256,12 @@ impl Widget for PlayerSlotWidget<'_> {
                 let (pw, ph) = hand_pixel_size(self.cards.len());
                 if pw > 0 && ph > 0 {
                     let mut pixel_buf = PixelBuffer::new(pw, ph);
-                    draw_hand(&mut pixel_buf, self.cards, &[]);
+                    draw_hand(
+                        &mut pixel_buf,
+                        self.cards,
+                        &[],
+                        self.y_offsets.as_deref(),
+                    );
                     let card_rows = ph.div_ceil(2) as u16;
                     let avail = (max_y - y).min(card_rows);
                     let card_area = Rect {

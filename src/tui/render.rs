@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use ratatui::layout::Rect;
 use ratatui::Frame;
 use ratatui::style::{Color, Style};
@@ -7,6 +9,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::game::hand::HandValue;
 use crate::game::state::{GamePhase, GameState};
 use crate::game::table::{SeatId, TablePhase, TableState};
+use crate::tui::card_render::{CARD_H, DEAL_ANIM_DURATION, DEAL_CARD_SLIDE};
 use crate::tui::layout::{compute_layout, compute_table_layout};
 use crate::tui::widgets::{ChipDisplay, HandWidget, PlayerSlotWidget};
 
@@ -273,7 +276,11 @@ fn render_table_status(
 /// Render the dealer's hand for the multiplayer table.
 fn render_table_dealer(frame: &mut Frame, area: &Rect, table: &TableState) {
     let cards = table.dealer_hand.cards();
-    let face_down = if matches!(table.phase, TablePhase::PlayerTurn { .. }) && cards.len() >= 2 {
+    let face_down = if matches!(
+        table.phase,
+        TablePhase::PlayerTurn { .. } | TablePhase::Dealing
+    ) && cards.len() >= 2
+    {
         vec![1] // Hide the hole card
     } else {
         vec![]
@@ -285,7 +292,17 @@ fn render_table_dealer(frame: &mut Frame, area: &Rect, table: &TableState) {
         HandValue::Value(cards.first().map_or(0, |c| c.rank.value()))
     };
 
-    let widget = HandWidget::new("Dealer", cards, value).face_down(face_down);
+    let mut widget = HandWidget::new("Dealer", cards, value).face_down(face_down);
+
+    // Deal animation: compute Y offsets for the dealer's cards
+    if let Some(deal_started) = table.deal_started {
+        let in_round_count = table.in_round_count();
+        let total_cards = 2 * (in_round_count + 1);
+        // Dealer's sequence indices: card 0 = num_in_round, card 1 = 2*num_in_round+1
+        let seq_indices = vec![in_round_count, 2 * in_round_count + 1];
+        widget = widget.y_offsets(deal_y_offsets(deal_started, total_cards, &seq_indices));
+    }
+
     frame.render_widget(widget, *area);
 }
 
@@ -320,7 +337,7 @@ fn render_player_slot(
     let bet: u32 = seat.hands.iter().map(|h| h.bet).sum();
     let status = compute_seat_status(&table.phase, seat, is_active);
 
-    let widget = PlayerSlotWidget::new(
+    let mut widget = PlayerSlotWidget::new(
         &seat.name,
         cards,
         value,
@@ -333,6 +350,29 @@ fn render_player_slot(
         hand_count,
         active_hand_idx,
     );
+
+    // Deal animation: compute Y offsets for this player's cards
+    if let Some(deal_started) = table.deal_started {
+        let in_round_seats: Vec<SeatId> = table
+            .seats
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                s.as_ref()
+                    .filter(|p| p.in_round)
+                    .map(|_| i)
+            })
+            .collect();
+        let in_round_count = in_round_seats.len();
+        let total_cards = 2 * (in_round_count + 1);
+
+        if let Some(pos) = in_round_seats.iter().position(|&id| id == seat_id) {
+            // Card 0 seq = pos, Card 1 seq = (num_in_round + 1) + pos
+            let seq_indices = vec![pos, in_round_count + 1 + pos];
+            widget = widget.y_offsets(deal_y_offsets(deal_started, total_cards, &seq_indices));
+        }
+    }
+
     frame.render_widget(widget, area);
 }
 
@@ -365,6 +405,44 @@ fn compute_seat_status(phase: &TablePhase, seat: &crate::game::table::SeatState,
         }
         _ => String::new(),
     }
+}
+
+/// Compute per-card Y offsets from an elapsed duration.
+///
+/// Each card slides in from above over `DEAL_CARD_SLIDE`, staggered so
+/// the entire sequence fits within `DEAL_ANIM_DURATION`.
+pub(crate) fn compute_deal_offsets(
+    elapsed: Duration,
+    total_cards: usize,
+    sequence_indices: &[usize],
+) -> Vec<i32> {
+    let stagger = if total_cards <= 1 {
+        DEAL_ANIM_DURATION
+    } else {
+        (DEAL_ANIM_DURATION - DEAL_CARD_SLIDE) / (total_cards as u32 - 1)
+    };
+
+    sequence_indices
+        .iter()
+        .map(|&seq| {
+            let card_start = stagger * seq as u32;
+            let progress = if elapsed < card_start {
+                0.0
+            } else {
+                ((elapsed - card_start).as_secs_f32() / DEAL_CARD_SLIDE.as_secs_f32()).min(1.0)
+            };
+            -((CARD_H as f32 * (1.0 - progress)) as i32)
+        })
+        .collect()
+}
+
+/// Compute per-card Y offsets for the deal animation from a start timestamp.
+fn deal_y_offsets(
+    deal_started: Instant,
+    total_cards: usize,
+    sequence_indices: &[usize],
+) -> Vec<i32> {
+    compute_deal_offsets(deal_started.elapsed(), total_cards, sequence_indices)
 }
 
 /// Render the controls for the multiplayer table.
@@ -433,4 +511,78 @@ fn render_table_controls(
     )))
     .block(block);
     frame.render_widget(paragraph, *area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::card_render::CARD_H;
+
+    #[test]
+    fn test_deal_offsets_at_zero_all_cards_above() {
+        let offsets = compute_deal_offsets(Duration::ZERO, 4, &[0, 1, 2, 3]);
+        for &off in &offsets {
+            assert_eq!(off, -CARD_H, "at t=0 all cards should be fully above");
+        }
+    }
+
+    #[test]
+    fn test_deal_offsets_after_animation_all_cards_landed() {
+        let elapsed = Duration::from_millis(600); // > 500ms
+        let offsets = compute_deal_offsets(elapsed, 4, &[0, 1, 2, 3]);
+        for &off in &offsets {
+            assert_eq!(off, 0, "after animation all cards should be at y=0");
+        }
+    }
+
+    #[test]
+    fn test_deal_offsets_cards_stagger_in_order() {
+        // Mid-animation: card 0 should be closer to 0 than card 3
+        let elapsed = Duration::from_millis(200);
+        let offsets = compute_deal_offsets(elapsed, 4, &[0, 3]);
+        assert!(
+            offsets[0] > offsets[1],
+            "card 0 (seq=0) should be closer to landed than card 1 (seq=3): {} vs {}",
+            offsets[0],
+            offsets[1]
+        );
+    }
+
+    #[test]
+    fn test_deal_offsets_single_card_no_divide_by_zero() {
+        // total_cards=1 should not panic and card slides over DEAL_ANIM_DURATION
+        let offsets = compute_deal_offsets(Duration::ZERO, 1, &[0]);
+        assert_eq!(offsets, vec![-CARD_H]);
+
+        let offsets = compute_deal_offsets(DEAL_ANIM_DURATION, 1, &[0]);
+        assert_eq!(offsets, vec![0]);
+    }
+
+    #[test]
+    fn test_deal_offsets_progress_clamped() {
+        // Well past animation end — offsets should still be 0, not positive
+        let elapsed = Duration::from_secs(5);
+        let offsets = compute_deal_offsets(elapsed, 4, &[0, 1, 2, 3]);
+        for &off in &offsets {
+            assert_eq!(off, 0, "offsets should be clamped at 0");
+        }
+    }
+
+    #[test]
+    fn test_deal_offsets_mid_slide_partial_offset() {
+        // For card seq=0 with 4 total cards:
+        // stagger = (500 - 120) / 3 = 126ms
+        // card_start = 0ms
+        // At elapsed = 60ms (half of DEAL_CARD_SLIDE=120ms), progress ≈ 0.5
+        // offset ≈ -(CARD_H * 0.5)
+        let elapsed = Duration::from_millis(60);
+        let offsets = compute_deal_offsets(elapsed, 4, &[0]);
+        let expected = -(CARD_H / 2);
+        assert!(
+            (offsets[0] - expected).abs() <= 1,
+            "mid-slide offset should be ~-{}: got {}",
+            CARD_H / 2,
+            offsets[0]
+        );
+    }
 }

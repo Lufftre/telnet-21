@@ -2,7 +2,7 @@ use claude_crew::game::card::{Card, Deck, Rank, Suit};
 use claude_crew::game::hand::{Hand, HandValue};
 use claude_crew::game::state::RoundResult;
 use claude_crew::game::table::{
-    join_table, process_table_action, TableAction, TablePhase, TableState,
+    complete_deal, join_table, process_table_action, TableAction, TablePhase, TableState,
 };
 use claude_crew::tui::layout::compute_table_layout;
 use claude_crew::tui::widgets::PlayerSlotWidget;
@@ -31,6 +31,7 @@ fn table_with_deck(draw_order: &[Card]) -> TableState {
         dealer_hand: Hand::new(),
         deck: Deck::from_cards(cards),
         message: None,
+        deal_started: None,
     }
 }
 
@@ -214,6 +215,7 @@ fn test_render_table_no_panic() {
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
     process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
     process_table_action(&mut table, 2, TableAction::PlaceBet(25), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).unwrap();
@@ -243,6 +245,7 @@ fn test_render_table_dealer_hole_card_hidden() {
 
     join_table(&mut table, "Alice".into(), 1000).unwrap();
     process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+    complete_deal(&mut table);
 
     assert!(matches!(table.phase, TablePhase::PlayerTurn { .. }));
 

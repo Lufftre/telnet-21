@@ -85,6 +85,8 @@ pub struct TableState {
     pub dealer_hand: Hand,
     pub deck: Deck,
     pub message: Option<String>,
+    /// Set when cards are dealt; cleared when animation completes.
+    pub deal_started: Option<std::time::Instant>,
 }
 
 impl TableState {
@@ -96,6 +98,7 @@ impl TableState {
             dealer_hand: Hand::new(),
             deck: Deck::from_cards(vec![]),
             message: None,
+            deal_started: None,
         }
     }
 
@@ -276,6 +279,7 @@ fn reset_table(table: &mut TableState) {
     table.phase = TablePhase::WaitingForPlayers;
     table.dealer_hand = Hand::new();
     table.message = None;
+    table.deal_started = None;
     // If any players still seated, mark them not in round
     for player in table.seats.iter_mut().flatten() {
         player.in_round = false;
@@ -589,6 +593,9 @@ fn advance_seat_hand(table: &mut TableState, seat: SeatId) {
 }
 
 /// Deal initial cards to all in-round players and the dealer.
+///
+/// Cards are dealt atomically, but the phase stays as `Dealing` until
+/// `complete_deal()` is called (after the animation timer fires).
 fn deal_round(table: &mut TableState, rng: &mut impl rand::Rng) -> Result<(), GameError> {
     table.phase = TablePhase::Dealing;
 
@@ -622,8 +629,33 @@ fn deal_round(table: &mut TableState, rng: &mut impl rand::Rng) -> Result<(), Ga
         table.dealer_hand.push(dealer_card);
     }
 
+    table.deal_started = Some(std::time::Instant::now());
+    Ok(())
+}
+
+/// Complete the deal after the animation finishes.
+///
+/// Checks for naturals and transitions phase from `Dealing` to
+/// `PlayerTurn` or `Resolution`.
+pub fn complete_deal(table: &mut TableState) {
+    if table.phase != TablePhase::Dealing {
+        return;
+    }
+    table.deal_started = None;
+
     // Check for naturals — auto-resolve any player with blackjack
     let dealer_bj = table.dealer_hand.is_blackjack();
+
+    let in_round_seats: Vec<SeatId> = table
+        .seats
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            s.as_ref()
+                .filter(|p| p.in_round)
+                .map(|_| i)
+        })
+        .collect();
 
     for &seat_id in &in_round_seats {
         let player = table.seats[seat_id].as_mut().expect("in-round seat exists");
@@ -637,7 +669,7 @@ fn deal_round(table: &mut TableState, rng: &mut impl rand::Rng) -> Result<(), Ga
     // If dealer has blackjack, all hands are auto-resolved → go to resolution
     if dealer_bj {
         resolve_round_mp(table);
-        return Ok(());
+        return;
     }
 
     // Find the first seat with an unresolved hand
@@ -652,8 +684,6 @@ fn deal_round(table: &mut TableState, rng: &mut impl rand::Rng) -> Result<(), Ga
             resolve_round_mp(table);
         }
     }
-
-    Ok(())
 }
 
 /// Dealer draws to 17+.
@@ -798,6 +828,7 @@ mod tests {
             dealer_hand: Hand::new(),
             deck: Deck::from_cards(cards),
             message: None,
+            deal_started: None,
         }
     }
 
@@ -850,6 +881,7 @@ mod tests {
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         // Place bet to trigger dealing (single player)
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         assert!(matches!(table.phase, TablePhase::PlayerTurn { .. }));
 
         // Join mid-round
@@ -887,7 +919,9 @@ mod tests {
 
         // Bob leaves
         leave_table(&mut table, 1, &mut rng);
-        // Now only Alice is in round and she has bet → should deal
+        // Now only Alice is in round and she has bet → should deal (stays Dealing until complete)
+        assert_eq!(table.phase, TablePhase::Dealing);
+        complete_deal(&mut table);
         assert!(matches!(table.phase, TablePhase::PlayerTurn { .. } | TablePhase::Resolution));
     }
 
@@ -904,12 +938,15 @@ mod tests {
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
 
-        // Should have dealt and moved to PlayerTurn
-        assert!(matches!(table.phase, TablePhase::PlayerTurn { active_seat: 0 }));
+        // Cards dealt, still in Dealing phase until complete_deal
+        assert_eq!(table.phase, TablePhase::Dealing);
         let alice = table.seats[0].as_ref().unwrap();
         assert_eq!(alice.hands[0].hand.len(), 2);
         assert_eq!(alice.chips, 900);
         assert_eq!(table.dealer_hand.len(), 2);
+
+        complete_deal(&mut table);
+        assert!(matches!(table.phase, TablePhase::PlayerTurn { active_seat: 0 }));
     }
 
     #[test]
@@ -931,7 +968,9 @@ mod tests {
 
         // Bob bets
         process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
-        // Both bet → deal → PlayerTurn
+        // Both bet → deal → Dealing (animation pending)
+        assert_eq!(table.phase, TablePhase::Dealing);
+        complete_deal(&mut table);
         assert!(matches!(table.phase, TablePhase::PlayerTurn { .. }));
     }
 
@@ -945,6 +984,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
 
         assert_eq!(table.seats[0].as_ref().unwrap().chips, 900);
     }
@@ -977,6 +1017,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
 
         let alice = table.seats[0].as_ref().unwrap();
@@ -994,6 +1035,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
 
         assert_eq!(table.phase, TablePhase::Resolution);
@@ -1015,6 +1057,7 @@ mod tests {
 
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
         process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+        complete_deal(&mut table);
 
         // Should be seat 0's turn first
         assert!(matches!(table.phase, TablePhase::PlayerTurn { active_seat: 0 }));
@@ -1040,6 +1083,7 @@ mod tests {
 
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
         process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+        complete_deal(&mut table);
 
         // It's seat 0's turn, seat 1 tries to hit
         let err = process_table_action(&mut table, 1, TableAction::Hit, &mut rng).unwrap_err();
@@ -1059,6 +1103,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
 
         assert_eq!(table.phase, TablePhase::Resolution);
         let alice = table.seats[0].as_ref().unwrap();
@@ -1081,6 +1126,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Hit, &mut rng).unwrap();
 
         assert_eq!(table.phase, TablePhase::Resolution);
@@ -1100,6 +1146,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
 
         assert_eq!(table.phase, TablePhase::Resolution);
@@ -1125,6 +1172,7 @@ mod tests {
 
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
         process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+        complete_deal(&mut table);
 
         // Both stand
         process_table_action(&mut table, 0, TableAction::Stand, &mut rng).unwrap();
@@ -1156,6 +1204,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::DoubleDown, &mut rng).unwrap();
 
         assert_eq!(table.phase, TablePhase::Resolution);
@@ -1177,6 +1226,7 @@ mod tests {
 
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        complete_deal(&mut table);
         process_table_action(&mut table, 0, TableAction::Split, &mut rng).unwrap();
 
         let alice = table.seats[0].as_ref().unwrap();
@@ -1204,6 +1254,7 @@ mod tests {
 
         process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
         process_table_action(&mut table, 1, TableAction::PlaceBet(50), &mut rng).unwrap();
+        complete_deal(&mut table);
 
         assert!(matches!(table.phase, TablePhase::PlayerTurn { active_seat: 0 }));
 
@@ -1234,5 +1285,64 @@ mod tests {
         join_table(&mut table, "Alice".into(), 1000).unwrap();
         let err = process_table_action(&mut table, 0, TableAction::PlaceBet(0), &mut rng).unwrap_err();
         assert!(matches!(err, GameError::InvalidBet(0)));
+    }
+
+    // -- Deal animation state --
+
+    #[test]
+    fn test_deal_sets_deal_started() {
+        let mut table = table_with_deck(&[
+            c(Rank::Five), c(Rank::King), c(Rank::Six), c(Rank::Seven),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+
+        assert_eq!(table.phase, TablePhase::Dealing);
+        assert!(table.deal_started.is_some(), "deal_started should be set after dealing");
+    }
+
+    #[test]
+    fn test_complete_deal_clears_deal_started() {
+        let mut table = table_with_deck(&[
+            c(Rank::Five), c(Rank::King), c(Rank::Six), c(Rank::Seven),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        assert!(table.deal_started.is_some());
+
+        complete_deal(&mut table);
+        assert!(table.deal_started.is_none(), "deal_started should be cleared after complete_deal");
+        assert!(matches!(table.phase, TablePhase::PlayerTurn { .. }));
+    }
+
+    #[test]
+    fn test_complete_deal_noop_when_not_dealing() {
+        let mut table = table_with_deck(&[]);
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        assert_eq!(table.phase, TablePhase::Betting);
+
+        complete_deal(&mut table);
+        assert_eq!(table.phase, TablePhase::Betting, "complete_deal should be no-op when not Dealing");
+        assert!(table.deal_started.is_none());
+    }
+
+    #[test]
+    fn test_reset_table_clears_deal_started() {
+        let mut table = table_with_deck(&[
+            c(Rank::Five), c(Rank::King), c(Rank::Six), c(Rank::Seven),
+        ]);
+        let mut rng = test_rng();
+
+        join_table(&mut table, "Alice".into(), 1000).unwrap();
+        process_table_action(&mut table, 0, TableAction::PlaceBet(100), &mut rng).unwrap();
+        assert!(table.deal_started.is_some());
+
+        // Leaving as last player triggers reset_table
+        leave_table(&mut table, 0, &mut rng);
+        assert!(table.deal_started.is_none(), "reset_table should clear deal_started");
     }
 }
